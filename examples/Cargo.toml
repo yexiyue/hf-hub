@@ -52,6 +52,10 @@ name = "progress"
 path = "progress.rs"
 
 [[example]]
+name = "http_download"
+path = "http_download.rs"
+
+[[example]]
 name = "progress_logger"
 path = "progress_logger.rs"
 

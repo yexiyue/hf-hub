@@ -12,8 +12,11 @@
 - 大于等于 8 MiB 的文件使用 4 MiB 分片，每文件 1–4 路，进程全局最多 4 个活跃 HTTP 数据请求；不支持 Range 时回退单流。
 - `.incomplete.ranges.json` 记录 ETag/大小/分片已保存长度，不保存凭据或 URL；稀疏文件长度不代表已完成字节。取消时补存断点，保存失败由 `download_checkpoint_failed()` 报告。
 - 复用并按需刷新过期 CDN 地址，校验文件身份；15 秒连接超时、90 秒读超时，排队不算网络超时。
+- Xet 下载聚合事件分离网络传输与文件重建统计，成功后补发最终快照；对应独立上游补丁 `37b6eebca7a3e1de2147e20eeb73c4508063057a`，不改变默认传输选择。
 
 文件持久化、分片、调度与 URL 解析分属私有模块；应用的任务列表、暂停状态、速率/ETA 和重启恢复由宿主负责。补丁不提供 Xet 稀疏文件续传，不能用文件长度冒充 Xet 完成进度。
+
+显式 HTTP 调用见 `examples/http_download.rs`；双维度 Xet 进度见 `examples/progress.rs`。
 
 ## 回归
 
@@ -30,6 +33,8 @@ cargo test -p talechime-backends --no-default-features --lib --test downloads_hf
 ```
 
 集成测试覆盖跨客户端全局并发、取消/新客户端续传、忽略 Range 回退、无效范围、内容损坏、503 重试、签名地址刷新与身份变化、断点写入失败；普通测试不下载模型。Windows、Wasm 与完整模型下载不由此次依赖迁移验证。
+
+本机检查使用 Rust 1.98.1 与 nightly rustfmt。上游原有 `retry::tests::connect_error_is_transient` 在本机及未修改的上游 main 均因 localhost 请求返回 502 而失败；本地测试结果单独标明排除这一项，不计为通过。Rust 1.99 的 Clippy 还会报告上游 `repository/diff.rs` 原有借用告警；补丁未加入全局 lint 豁免。
 
 ## 上游关系与退出条件
 
