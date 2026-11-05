@@ -134,13 +134,18 @@ pub(crate) struct HFClientInner {
     pub(crate) xet_state: std::sync::Mutex<crate::xet::XetState>,
 }
 
+enum TokenConfig {
+    Discover,
+    Explicit(Option<String>),
+}
+
 /// Builder for [`HFClient`].
 ///
 /// Get one via [`HFClient::builder()`] or [`HFClientBuilder::new()`].
 /// Call [`build()`](HFClientBuilder::build) when all options are set.
 pub struct HFClientBuilder {
     endpoint: Option<String>,
-    token: Option<String>,
+    token: TokenConfig,
     user_agent: Option<String>,
     headers: Option<HeaderMap>,
     client: Option<reqwest::Client>,
@@ -156,7 +161,7 @@ impl HFClientBuilder {
     pub fn new() -> Self {
         Self {
             endpoint: None,
-            token: None,
+            token: TokenConfig::Discover,
             user_agent: None,
             headers: None,
             client: None,
@@ -184,7 +189,14 @@ impl HFClientBuilder {
     /// Sets the authentication token. Without this, the client falls back to the `HF_TOKEN` env
     /// var and the cached token file written by `huggingface-cli login`.
     pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.token = Some(token.into());
+        self.token = TokenConfig::Explicit(Some(token.into()));
+        self
+    }
+
+    /// Set the exact optional token. `None` disables environment and token-file
+    /// discovery, allowing a host to request anonymous access explicitly.
+    pub fn maybe_token(mut self, token: Option<String>) -> Self {
+        self.token = TokenConfig::Explicit(token);
         self
     }
 
@@ -248,7 +260,10 @@ impl HFClientBuilder {
 
         let _ = url::Url::parse(&endpoint)?;
 
-        let token = self.token.or_else(resolve_token);
+        let token = match self.token {
+            TokenConfig::Discover => resolve_token(),
+            TokenConfig::Explicit(token) => token,
+        };
 
         let cache_dir = self.cache_dir.unwrap_or_else(constants::resolve_cache_dir);
 
@@ -1014,6 +1029,30 @@ mod tests {
 
             let client = HFClientBuilder::new().build().unwrap();
             assert!(client.inner.token.is_none());
+        }
+
+        #[test]
+        #[serial]
+        fn explicit_anonymous_config_ignores_environment_token() {
+            let _guard = EnvGuard::new();
+            unsafe { std::env::set_var(HF_TOKEN, "environment-token") };
+            let client = HFClientBuilder::new()
+                .endpoint("https://huggingface.co")
+                .maybe_token(None)
+                .build()
+                .unwrap();
+            assert!(client.inner.token.is_none());
+        }
+
+        #[test]
+        fn explicit_token_can_follow_anonymous_config() {
+            let client = HFClientBuilder::new()
+                .endpoint("https://huggingface.co")
+                .maybe_token(None)
+                .token("explicit-token")
+                .build()
+                .unwrap();
+            assert_eq!(client.inner.token.as_deref(), Some("explicit-token"));
         }
 
         #[test]
