@@ -125,6 +125,8 @@ pub(crate) struct HFClientInner {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) no_redirect_client: reqwest::Client,
     pub(crate) retry_config: RetryConfig,
+    pub(crate) http_download_connections: usize,
+    pub(crate) checkpoint_failed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) endpoint: String,
     pub(crate) token: Option<String>,
     pub(crate) cache_dir: std::path::PathBuf,
@@ -144,6 +146,7 @@ pub struct HFClientBuilder {
     client: Option<reqwest::Client>,
     cache_dir: Option<std::path::PathBuf>,
     cache_enabled: Option<bool>,
+    http_download_connections: usize,
     retry_max_attempts: Option<usize>,
     retry_base_delay: Option<Duration>,
 }
@@ -159,9 +162,16 @@ impl HFClientBuilder {
             client: None,
             cache_dir: None,
             cache_enabled: None,
+            http_download_connections: 4,
             retry_max_attempts: None,
             retry_base_delay: None,
         }
+    }
+
+    /// Per-file HTTP range concurrency (1..=4), sharing a process-wide limit of four.
+    pub fn http_download_connections(mut self, connections: usize) -> Self {
+        self.http_download_connections = connections.clamp(1, 4);
+        self
     }
 
     /// Overrides the Hub base URL (default: `https://huggingface.co`, or `HF_ENDPOINT` env var).
@@ -258,11 +268,20 @@ impl HFClientBuilder {
 
         let client = match self.client {
             Some(c) => c,
-            None => reqwest::Client::builder().default_headers(default_headers.clone()).build()?,
+            None => {
+                let builder = reqwest::Client::builder().default_headers(default_headers.clone());
+                #[cfg(not(target_family = "wasm"))]
+                let builder = builder
+                    .connect_timeout(Duration::from_secs(15))
+                    .read_timeout(Duration::from_secs(90));
+                builder.build()?
+            },
         };
 
         #[cfg(not(target_family = "wasm"))]
         let no_redirect_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(90))
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -278,6 +297,8 @@ impl HFClientBuilder {
                 #[cfg(not(target_family = "wasm"))]
                 no_redirect_client,
                 retry_config,
+                http_download_connections: self.http_download_connections,
+                checkpoint_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 endpoint: endpoint.trim_end_matches('/').to_string(),
                 token,
                 cache_dir,
@@ -313,6 +334,11 @@ impl Default for HFClientBuilder {
 }
 
 impl HFClient {
+    /// Whether cancellation failed to persist a transfer checkpoint.
+    pub fn download_checkpoint_failed(&self) -> bool {
+        self.inner.checkpoint_failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Creates a client with default settings, reading the token and endpoint from the
     /// environment. Equivalent to `HFClient::builder().build()`.
     ///
@@ -411,39 +437,57 @@ impl HFClient {
         format!("{}/api/buckets/{}", self.endpoint(), bucket_id)
     }
 
-    /// Issue a HEAD request via the no-redirect client, manually following
-    /// *relative* redirects (Location without a host).
-    ///
-    /// The Hub 307s to the canonical repo path when a repo id differs in
-    /// casing (e.g. `snowflake/…` → `Snowflake/…`); that response carries no
-    /// ETag, so metadata extraction must happen after following it. Absolute
-    /// redirects (e.g. to the CDN) are returned as-is — their headers already
-    /// carry the linked metadata. Mirrors `huggingface_hub`'s
-    /// `follow_relative_redirects` behavior.
+    /// Resolve Hub metadata through canonical-path and metadata-less mirror redirects.
+    /// Stop before CDN redirects carrying ETag metadata. Crossing an origin strips
+    /// request credentials; HTTPS redirects cannot downgrade to HTTP.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn head_with_relative_redirects(
+    pub(crate) async fn head_with_metadata_redirects(
         &self,
         url: &str,
         headers: &HeaderMap,
     ) -> HFResult<reqwest::Response> {
-        const MAX_RELATIVE_REDIRECTS: usize = 10;
+        const MAX_METADATA_REDIRECTS: usize = 10;
         let mut url = Url::parse(url)?;
-        for _ in 0..=MAX_RELATIVE_REDIRECTS {
-            let response = retry::retry(self.retry_config(), || {
-                self.no_redirect_client().head(url.clone()).headers(headers.clone()).send()
+        let mut strip_credentials = false;
+        for _ in 0..=MAX_METADATA_REDIRECTS {
+            let response = retry::retry(self.retry_config(), || async {
+                let mut request = self.no_redirect_client().head(url.clone()).headers(headers.clone()).build()?;
+                // Remove credentials after request construction, including client defaults.
+                if strip_credentials {
+                    for name in [
+                        reqwest::header::AUTHORIZATION,
+                        reqwest::header::COOKIE,
+                        reqwest::header::PROXY_AUTHORIZATION,
+                    ] {
+                        request.headers_mut().remove(name);
+                    }
+                }
+                self.no_redirect_client().execute(request).await
             })
             .await?;
             if response.status().is_redirection()
                 && let Some(location) = response.headers().get(reqwest::header::LOCATION)
                 && let Ok(location) = location.to_str()
-                && is_relative_location(location)
             {
-                url = url.join(location)?;
-                continue;
+                // Hub/CDN redirects carry cache metadata: do not follow those.
+                // A mirror's metadata-less absolute redirect must resolve first.
+                let has_metadata = response.headers().contains_key("x-linked-etag")
+                    || response.headers().contains_key(reqwest::header::ETAG);
+                if is_relative_location(location) || !has_metadata {
+                    let next = url.join(location)?;
+                    if !matches!(next.scheme(), "http" | "https")
+                        || (url.scheme() == "https" && next.scheme() != "https")
+                    {
+                        return Err(HFError::InvalidParameter("unsafe Hub metadata redirect".into()));
+                    }
+                    strip_credentials |= next.origin() != url.origin();
+                    url = next;
+                    continue;
+                }
             }
             return Ok(response);
         }
-        Err(HFError::malformed_response_at("too many relative redirects", url.to_string()))
+        Err(HFError::malformed_response("too many Hub metadata redirects"))
     }
 
     /// Check an HTTP response and map error status codes to HFError variants.

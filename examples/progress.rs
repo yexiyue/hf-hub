@@ -88,7 +88,7 @@ impl ProgressHandler for PrintProgressHandler {
 
 #[tokio::main]
 async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
+    let client = HFClient::builder().http_download_connections(2).build()?;
     let model = client.model("openai-community", "gpt2");
 
     let tmp_dir = tempfile::tempdir().expect("failed to create tempdir");
@@ -96,6 +96,7 @@ async fn main() -> hf_hub::HFResult<()> {
     let path = model
         .download_file()
         .filename("config.json")
+        .use_xet(false)
         .local_dir(tmp_dir.path().to_path_buf())
         .progress(PrintProgressHandler)
         .send()

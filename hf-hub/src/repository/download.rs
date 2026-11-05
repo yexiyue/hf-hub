@@ -56,6 +56,7 @@ struct DownloadFileParams {
     revision: Option<String>,
     force_download: bool,
     local_files_only: bool,
+    use_xet: bool,
     progress: Option<Progress>,
 }
 
@@ -295,7 +296,7 @@ impl<T: RepoType> HFRepository<T> {
             total_bytes: file_size,
         });
 
-        if has_xet_hash {
+        if has_xet_hash && params.use_xet {
             let local_dir = params.local_dir.as_ref().unwrap();
             return self
                 .xet_download_to_local_dir(revision, &params.filename, local_dir, &head_response, &params.progress)
@@ -331,6 +332,7 @@ impl<T: RepoType> HFRepository<T> {
             &params.progress,
             Some(&params.filename),
             file_size,
+            0,
         )
         .await?;
         params.progress.emit(DownloadEvent::Progress {
@@ -455,7 +457,7 @@ impl<T: RepoType> HFRepository<T> {
             head_headers.insert(IF_NONE_MATCH, hv);
         }
 
-        let head_response = self.hf_client.head_with_relative_redirects(&url, &head_headers).await?;
+        let head_response = self.hf_client.head_with_metadata_redirects(&url, &head_headers).await?;
 
         let status = head_response.status();
 
@@ -487,6 +489,7 @@ impl<T: RepoType> HFRepository<T> {
         let etag = extract_etag(&head_response)
             .ok_or_else(|| HFError::malformed_response_at("missing ETag header", url.clone()));
         let commit_hash = extract_commit_hash(&head_response);
+        let resolved_body_url = crate::http_transfer::body_url(&head_response)?;
         let xet_hash = extract_xet_hash(&head_response);
         let has_xet_hash = xet_hash.is_some();
         let file_size: u64 = extract_file_size(&head_response).unwrap_or_else(|| {
@@ -515,7 +518,7 @@ impl<T: RepoType> HFRepository<T> {
             total_bytes: file_size,
         });
 
-        if has_xet_hash {
+        if has_xet_hash && params.use_xet {
             let xet_hash =
                 xet_hash.ok_or_else(|| HFError::malformed_response_at("missing X-Xet-Hash header", url.clone()))?;
             let blob = cache::blob_path(cache_dir, repo_folder, &etag);
@@ -552,19 +555,82 @@ impl<T: RepoType> HFRepository<T> {
             std::fs::create_dir_all(parent)?;
         }
 
-        let dl_headers = self.hf_client.auth_headers();
-        let response = retry::retry(self.hf_client.retry_config(), || {
-            self.hf_client.http_client().get(&url).headers(dl_headers.clone()).send()
-        })
-        .await?;
-        stream_response_to_file_with_progress(
-            response,
-            &incomplete_path,
-            &params.progress,
-            Some(&params.filename),
+        // Recheck after taking the shared lock: another process may have finished.
+        if blob.exists() && !force_download {
+            return finalize_cached_file(cache_dir, repo_folder, revision, &commit_hash, &params.filename, &etag).await;
+        }
+        let source = crate::http_transfer::Source::new(
+            self.hf_client.clone(),
+            url.clone(),
+            resolved_body_url,
             file_size,
-        )
-        .await?;
+            etag.clone(),
+        );
+        let parallel = file_size >= 8 * 1024 * 1024;
+        let ranged = if parallel {
+            crate::http_transfer::download(
+                &source,
+                &incomplete_path,
+                &params.filename,
+                &params.progress,
+                force_download,
+            )
+            .await?
+        } else {
+            false
+        };
+        if !ranged {
+            let _permit = crate::http_transfer::permit().await?;
+            let offset = if force_download {
+                0
+            } else {
+                std::fs::metadata(&incomplete_path).map(|m| m.len()).unwrap_or(0)
+            };
+            let offset = if offset < file_size { offset } else { 0 };
+            let range = (offset > 0).then(|| format!("bytes={offset}-"));
+            let response = source.fetch(range.as_deref()).await?;
+            let response = self
+                .hf_client
+                .check_response(
+                    response,
+                    Some(&repo_path),
+                    crate::error::NotFoundContext::Entry {
+                        path: params.filename.clone(),
+                    },
+                )
+                .await?;
+            let initial_bytes = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                let range = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok());
+                let expected = format!("bytes {offset}-{}/{}", file_size.saturating_sub(1), file_size);
+                if range != Some(expected.as_str()) {
+                    return Err(HFError::malformed_response("unexpected Content-Range for resumed download"));
+                }
+                offset
+            } else {
+                // A server may ignore Range. Start over rather than appending duplicate bytes.
+                0
+            };
+            stream_response_to_file_with_progress(
+                response,
+                &incomplete_path,
+                &params.progress,
+                Some(&params.filename),
+                file_size,
+                initial_bytes,
+            )
+            .await?;
+        }
+        if std::fs::metadata(&incomplete_path)?.len() != file_size {
+            return Err(HFError::malformed_response("downloaded size differs from Hub metadata"));
+        }
+        if let Err(error) = crate::http_transfer::verify(&incomplete_path, &etag).await {
+            crate::http_transfer::clear_checkpoint(&incomplete_path)?;
+            std::fs::File::create(&incomplete_path)?;
+            return Err(error);
+        }
         params.progress.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: params.filename.clone(),
@@ -574,6 +640,7 @@ impl<T: RepoType> HFRepository<T> {
             }],
         });
         std::fs::rename(&incomplete_path, &blob)?;
+        crate::http_transfer::clear_checkpoint(&incomplete_path)?;
 
         finalize_cached_file(cache_dir, repo_folder, revision, &commit_hash, &params.filename, &etag).await
     }
@@ -684,7 +751,7 @@ impl<T: RepoType> HFRepository<T> {
                     let url = self
                         .hf_client
                         .download_url(self.repo_type.url_prefix(), repo_path_ref, commit_hash_ref, &filename)?;
-                    let resp = self.hf_client.head_with_relative_redirects(&url, &auth).await?;
+                    let resp = self.hf_client.head_with_metadata_redirects(&url, &auth).await?;
                     // Per-file 404 resilience: write a .no_exist marker and skip
                     // the file rather than aborting the entire snapshot download.
                     // This matches the Python huggingface_hub library behavior.
@@ -951,6 +1018,7 @@ fn build_download_params(
             revision: Some(commit_hash.to_string()),
             force_download,
             local_files_only: false,
+            use_xet: true,
             progress: progress.clone(),
         })
         .collect()
@@ -979,16 +1047,22 @@ async fn stream_response_to_file_with_progress(
     handler: &Option<Progress>,
     filename: Option<&str>,
     total_bytes: u64,
+    initial_bytes: u64,
 ) -> HFResult<()> {
-    let mut file = std::fs::File::create(dest)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(initial_bytes == 0)
+        .append(initial_bytes > 0)
+        .open(dest)?;
     let mut stream = response.bytes_stream();
-    let mut bytes_read: u64 = 0;
+    let mut bytes_read: u64 = initial_bytes;
 
     if let (Some(h), Some(filename)) = (handler, filename) {
         h.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: filename.to_string(),
-                bytes_completed: 0,
+                bytes_completed: initial_bytes,
                 total_bytes,
                 status: FileStatus::Started,
             }],
@@ -1012,6 +1086,9 @@ async fn stream_response_to_file_with_progress(
         }
     }
     file.flush()?;
+    if total_bytes > 0 && bytes_read != total_bytes {
+        return Err(HFError::malformed_response("downloaded size differs from Hub metadata"));
+    }
     Ok(())
 }
 
@@ -1156,6 +1233,9 @@ impl<T: RepoType> HFRepository<T> {
         /// Only return the file if cached locally; never make a network request.
         #[builder(default)]
         local_files_only: bool,
+        /// Use Xet for Xet-backed files; false selects the standard HTTP cache path.
+        #[builder(default = true)]
+        use_xet: bool,
         /// Progress handler.
         #[builder(into)]
         progress: Option<Progress>,
@@ -1166,6 +1246,7 @@ impl<T: RepoType> HFRepository<T> {
             revision,
             force_download,
             local_files_only,
+            use_xet,
             progress,
         }))
         .await
@@ -1336,6 +1417,7 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
         #[builder(into)] revision: Option<String>,
         #[builder(default)] force_download: bool,
         #[builder(default)] local_files_only: bool,
+        #[builder(default = true)] use_xet: bool,
         #[builder(into)] progress: Option<Progress>,
     ) -> HFResult<PathBuf> {
         self.runtime.block_on(
@@ -1346,6 +1428,7 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
                 .maybe_revision(revision)
                 .force_download(force_download)
                 .local_files_only(local_files_only)
+                .use_xet(use_xet)
                 .maybe_progress(progress)
                 .send(),
         )
