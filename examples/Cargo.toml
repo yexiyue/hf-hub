@@ -52,8 +52,8 @@ name = "progress"
 path = "progress.rs"
 
 [[example]]
-name = "http_download"
-path = "http_download.rs"
+name = "cached_download"
+path = "cached_download.rs"
 
 [[example]]
 name = "progress_logger"

@@ -164,9 +164,10 @@ Never expose it publicly.
 
 > **Agents MUST update this section when adding new crates or large modules.**
 
-The fork's private native `http_transfer.rs` handles bounded HTTP ranges and verification;
-`http_transfer/source.rs` owns download URL resolution/refresh and
-`http_transfer/checkpoint.rs` owns durable range checkpoints. See `FORK.md` for scope and validation.
+The fork's private native `transfer.rs` schedules missing ranges and verifies content.
+`transfer/http.rs` owns HTTP URLs and range validation, `transfer/xet.rs` adapts
+unordered Xet data, and `transfer/checkpoint.rs` / `transfer/coverage.rs` own durable
+prefixes and in-memory fragment coverage. See `FORK.md` for scope and validation.
 
 Types and API methods live together per component. Each component is either a single file (for smaller components) or a folder (when the impl block needs splitting). The user-facing types are re-exported flat at `hf_hub::<component>::…` (e.g., `hf_hub::repository::CommitOperation`); no `hf_hub::types` module exists.
 

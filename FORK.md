@@ -1,22 +1,24 @@
 # hf-hub 下载补丁维护
 
-本 fork 用于原生桌面应用的大模型下载，基于官方 hf-hub 1.0.0 对应提交 `dcf865adacf7cbb750038d6521deb16c670ffd42`，保留上游历史与 Apache-2.0 许可证。补丁由 TaleChime 的本地副本迁入；本次只改变源码托管和 Cargo 依赖来源，不升级上游基线。
+本 fork 用于原生桌面应用的大模型下载，基于官方 hf-hub 1.0.0 对应提交 `dcf865adacf7cbb750038d6521deb16c670ffd42`，保留上游历史与 Apache-2.0 许可证。补丁由 TaleChime 的本地副本迁入；Xet 可续传适配使用 hf-xet 1.8 的乱序流与取消 API。
 
 维护分支：`codex/resumable-http-downloads`。消费者必须以完整 Git `rev` 固定补丁提交，不依赖移动分支；上游 `main` 不承载本地补丁。
 
 ## 补丁范围
 
-- `download_file().use_xet(false)`：允许单文件显式选择标准 HTTP，默认仍为 Xet。
+- `download_file().use_xet(false)` 显式选择 HTTP；默认优先使用文件元数据声明的 Xet。共享缓存下载可显式 `.http_fallback(true)`，在 Xet 服务不支持或网络失败时转为 HTTP；取消、校验失败、磁盘错误不触发回退。
 - 无元数据的绝对 HEAD 跳转处理；携带 Hub 元数据时停止，不误追踪 CDN HEAD；跨 origin 清除 Authorization/Cookie/Proxy-Authorization，禁止 HTTPS 降级，限制跳转次数。
 - 保留官方 HF blob 锁、快照指针和缓存发布路径。HTTP Range 续传、状态/范围/长度验证，64 位十六进制 ETag 做 SHA-256 验证。
-- 大于等于 8 MiB 的文件使用 4 MiB 分片，每文件 1–4 路，进程全局最多 4 个活跃 HTTP 数据请求；不支持 Range 时回退单流。
+- 断点以 4 MiB 为单位，每文件可设 1–4 个缺失范围任务、进程全局最多 4 个活跃范围。HTTP 通常每次取一片；Xet 合并连续缺失区间，使用官方乱序流和自适应并发，保留内部压缩与去重。HTTP 不支持 Range 时回退单流。
 - `.incomplete.ranges.json` 记录 ETag/大小/分片已保存长度，不保存凭据或 URL；稀疏文件长度不代表已完成字节。取消时补存断点，保存失败由 `download_checkpoint_failed()` 报告。
-- 复用并按需刷新过期 CDN 地址，校验文件身份；15 秒连接超时、90 秒读超时，排队不算网络超时。
+- 复用并按需刷新过期 CDN 地址，校验文件身份；HTTP 连接/读超时为 15/90 秒；Xet 初始化最多 15 秒，取得执行槽后首个解码片段最多 30 秒，随后每个片段最多 90 秒。排队和最终校验不按文件进度计超时。
 - Xet 下载聚合事件分离网络传输与文件重建统计，成功后补发最终快照；对应独立上游补丁 `37b6eebca7a3e1de2147e20eeb73c4508063057a`，不改变默认传输选择。
 
-文件持久化、分片、调度与 URL 解析分属私有模块；应用的任务列表、暂停状态、速率/ETA 和重启恢复由宿主负责。补丁不提供 Xet 稀疏文件续传，不能用文件长度冒充 Xet 完成进度。
+HTTP、Xet 数据源、范围调度、持久化与覆盖计算分属私有模块。乱序块按真实偏移写入，每片仅把连续有效前缀记入断点；未接齐的离散片段只在内存中记录，暂停后允许重新请求这些片段。HTTP 与 Xet 共用此断点，回退和新客户端续传均不猜测稀疏文件长度。缺少断点标记的旧临时文件不视为有效前缀。
 
-显式 HTTP 调用见 `examples/http_download.rs`；双维度 Xet 进度见 `examples/progress.rs`。
+应用的任务列表、暂停状态、速率/ETA 和重启恢复由宿主负责。进度代表已确认文件字节，不能冒充网络线上字节。共享缓存入口使用可续传 Xet；上游原有 local-dir/snapshot 路径仍有独立边界，`http_fallback` 当前作用于单文件共享缓存入口。
+
+自动选择与回退见 `examples/cached_download.rs`；双维度 Xet 进度见 `examples/progress.rs`。
 
 ## 回归
 
@@ -32,7 +34,7 @@ cargo +nightly fmt --all --check
 cargo test -p talechime-backends --no-default-features --lib --test downloads_hf_local --test downloads_parallel
 ```
 
-集成测试覆盖跨客户端全局并发、取消/新客户端续传、忽略 Range 回退、无效范围、内容损坏、503 重试、签名地址刷新与身份变化、断点写入失败；普通测试不下载模型。Windows、Wasm 与完整模型下载不由此次依赖迁移验证。
+测试覆盖全局范围调度、乱序覆盖去重、部分 Xet 数据后的 HTTP 续传、Xet 端点不支持、鉴权/磁盘/校验失败不回退，以及既有 HTTP 范围与签名刷新。真实公网短时与完整小文件验证单独记录；普通测试不下载模型。Wasm 编译单独检查，Windows 实机和完整生产模型不由本次检查证明。
 
 本机检查使用 Rust 1.98.1 与 nightly rustfmt。上游原有 `retry::tests::connect_error_is_transient` 在本机及未修改的上游 main 均因 localhost 请求返回 502 而失败；本地测试结果单独标明排除这一项，不计为通过。Rust 1.99 的 Clippy 还会报告上游 `repository/diff.rs` 原有借用告警；补丁未加入全局 lint 豁免。
 

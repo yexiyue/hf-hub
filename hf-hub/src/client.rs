@@ -125,7 +125,7 @@ pub(crate) struct HFClientInner {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) no_redirect_client: reqwest::Client,
     pub(crate) retry_config: RetryConfig,
-    pub(crate) http_download_connections: usize,
+    pub(crate) download_connections: usize,
     pub(crate) checkpoint_failed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) endpoint: String,
     pub(crate) token: Option<String>,
@@ -146,7 +146,7 @@ pub struct HFClientBuilder {
     client: Option<reqwest::Client>,
     cache_dir: Option<std::path::PathBuf>,
     cache_enabled: Option<bool>,
-    http_download_connections: usize,
+    download_connections: usize,
     retry_max_attempts: Option<usize>,
     retry_base_delay: Option<Duration>,
 }
@@ -162,15 +162,16 @@ impl HFClientBuilder {
             client: None,
             cache_dir: None,
             cache_enabled: None,
-            http_download_connections: 4,
+            download_connections: 4,
             retry_max_attempts: None,
             retry_base_delay: None,
         }
     }
 
-    /// Per-file HTTP range concurrency (1..=4), sharing a process-wide limit of four.
-    pub fn http_download_connections(mut self, connections: usize) -> Self {
-        self.http_download_connections = connections.clamp(1, 4);
+    /// Concurrent missing ranges per file (1..=4), sharing four process-wide slots.
+    /// Xet adaptively fetches its compressed chunks within each range.
+    pub fn download_connections(mut self, connections: usize) -> Self {
+        self.download_connections = connections.clamp(1, 4);
         self
     }
 
@@ -297,7 +298,7 @@ impl HFClientBuilder {
                 #[cfg(not(target_family = "wasm"))]
                 no_redirect_client,
                 retry_config,
-                http_download_connections: self.http_download_connections,
+                download_connections: self.download_connections,
                 checkpoint_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 endpoint: endpoint.trim_end_matches('/').to_string(),
                 token,

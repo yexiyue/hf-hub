@@ -211,10 +211,10 @@
 mod client;
 pub(crate) mod constants;
 mod error;
-#[cfg(not(target_family = "wasm"))]
-mod http_transfer;
 mod pagination;
 mod retry;
+#[cfg(not(target_family = "wasm"))]
+mod transfer;
 
 #[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]

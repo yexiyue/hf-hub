@@ -57,6 +57,7 @@ struct DownloadFileParams {
     force_download: bool,
     local_files_only: bool,
     use_xet: bool,
+    http_fallback: bool,
     progress: Option<Progress>,
 }
 
@@ -489,7 +490,7 @@ impl<T: RepoType> HFRepository<T> {
         let etag = extract_etag(&head_response)
             .ok_or_else(|| HFError::malformed_response_at("missing ETag header", url.clone()));
         let commit_hash = extract_commit_hash(&head_response);
-        let resolved_body_url = crate::http_transfer::body_url(&head_response)?;
+        let resolved_body_url = crate::transfer::body_url(&head_response)?;
         let xet_hash = extract_xet_hash(&head_response);
         let has_xet_hash = xet_hash.is_some();
         let file_size: u64 = extract_file_size(&head_response).unwrap_or_else(|| {
@@ -518,23 +519,6 @@ impl<T: RepoType> HFRepository<T> {
             total_bytes: file_size,
         });
 
-        if has_xet_hash && params.use_xet {
-            let xet_hash =
-                xet_hash.ok_or_else(|| HFError::malformed_response_at("missing X-Xet-Hash header", url.clone()))?;
-            let blob = cache::blob_path(cache_dir, repo_folder, &etag);
-            if !blob.exists() || force_download {
-                if let Some(parent) = blob.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let _lock = cache::acquire_lock(cache_dir, repo_folder, &etag).await?;
-
-                self.xet_download_to_blob(revision, &params.filename, &xet_hash, file_size, &blob, &params.progress)
-                    .await?;
-            }
-
-            return finalize_cached_file(cache_dir, repo_folder, revision, &commit_hash, &params.filename, &etag).await;
-        }
-
         let blob = cache::blob_path(cache_dir, repo_folder, &etag);
 
         if blob.exists() && !force_download {
@@ -559,28 +543,50 @@ impl<T: RepoType> HFRepository<T> {
         if blob.exists() && !force_download {
             return finalize_cached_file(cache_dir, repo_folder, revision, &commit_hash, &params.filename, &etag).await;
         }
-        let source = crate::http_transfer::Source::new(
+        let source = crate::transfer::HttpSource::new(
             self.hf_client.clone(),
             url.clone(),
             resolved_body_url,
             file_size,
             etag.clone(),
         );
-        let parallel = file_size >= 8 * 1024 * 1024;
-        let ranged = if parallel {
-            crate::http_transfer::download(
+        let mut force_remaining = force_download;
+        let mut ranged = false;
+        if has_xet_hash && params.use_xet {
+            let result = async {
+                let hash = xet_hash.ok_or_else(|| HFError::malformed_response("missing X-Xet-Hash header"))?;
+                let xet = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    self.resumable_xet_source(revision, hash, file_size, etag.clone()),
+                )
+                .await
+                .map_err(|_| crate::transfer::xet_timeout())??;
+                tracing::info!(transport = "xet", "starting cached download");
+                let force = std::mem::replace(&mut force_remaining, false);
+                crate::transfer::download(&xet, &incomplete_path, &params.filename, &params.progress, force).await
+            }
+            .await;
+            match result {
+                Ok(done) => ranged = done,
+                Err(error) if params.http_fallback && crate::transfer::can_fallback_from_xet(&error) => {
+                    tracing::warn!("Xet unavailable; falling back to HTTP with saved range checkpoints");
+                },
+                Err(error) => return Err(error),
+            }
+        }
+        if !ranged && file_size > 0 {
+            tracing::info!(transport = "http", "starting cached download");
+            ranged = crate::transfer::download(
                 &source,
                 &incomplete_path,
                 &params.filename,
                 &params.progress,
-                force_download,
+                force_remaining,
             )
-            .await?
-        } else {
-            false
-        };
+            .await?;
+        }
         if !ranged {
-            let _permit = crate::http_transfer::permit().await?;
+            let _permit = crate::transfer::permit().await?;
             let offset = if force_download {
                 0
             } else {
@@ -626,8 +632,8 @@ impl<T: RepoType> HFRepository<T> {
         if std::fs::metadata(&incomplete_path)?.len() != file_size {
             return Err(HFError::malformed_response("downloaded size differs from Hub metadata"));
         }
-        if let Err(error) = crate::http_transfer::verify(&incomplete_path, &etag).await {
-            crate::http_transfer::clear_checkpoint(&incomplete_path)?;
+        if let Err(error) = crate::transfer::verify(&incomplete_path, &etag).await {
+            crate::transfer::clear_checkpoint(&incomplete_path)?;
             std::fs::File::create(&incomplete_path)?;
             return Err(error);
         }
@@ -640,7 +646,7 @@ impl<T: RepoType> HFRepository<T> {
             }],
         });
         std::fs::rename(&incomplete_path, &blob)?;
-        crate::http_transfer::clear_checkpoint(&incomplete_path)?;
+        crate::transfer::clear_checkpoint(&incomplete_path)?;
 
         finalize_cached_file(cache_dir, repo_folder, revision, &commit_hash, &params.filename, &etag).await
     }
@@ -1019,6 +1025,7 @@ fn build_download_params(
             force_download,
             local_files_only: false,
             use_xet: true,
+            http_fallback: false,
             progress: progress.clone(),
         })
         .collect()
@@ -1236,6 +1243,10 @@ impl<T: RepoType> HFRepository<T> {
         /// Use Xet for Xet-backed files; false selects the standard HTTP cache path.
         #[builder(default = true)]
         use_xet: bool,
+        /// Fall back to HTTP when shared-cache Xet transport is unavailable.
+        /// Cancellation, invalid data and local disk errors are returned directly.
+        #[builder(default)]
+        http_fallback: bool,
         /// Progress handler.
         #[builder(into)]
         progress: Option<Progress>,
@@ -1247,6 +1258,7 @@ impl<T: RepoType> HFRepository<T> {
             force_download,
             local_files_only,
             use_xet,
+            http_fallback,
             progress,
         }))
         .await
@@ -1418,6 +1430,7 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
         #[builder(default)] force_download: bool,
         #[builder(default)] local_files_only: bool,
         #[builder(default = true)] use_xet: bool,
+        #[builder(default)] http_fallback: bool,
         #[builder(into)] progress: Option<Progress>,
     ) -> HFResult<PathBuf> {
         self.runtime.block_on(
@@ -1429,6 +1442,7 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
                 .force_download(force_download)
                 .local_files_only(local_files_only)
                 .use_xet(use_xet)
+                .http_fallback(http_fallback)
                 .maybe_progress(progress)
                 .send(),
         )

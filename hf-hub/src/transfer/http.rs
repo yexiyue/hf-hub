@@ -1,3 +1,6 @@
+use futures::TryStreamExt;
+
+use super::{ChunkStream, RangeError, RangeSource};
 use crate::HFClient;
 use crate::error::{HFError, HFResult};
 
@@ -9,6 +12,48 @@ pub(crate) struct Source {
     url: tokio::sync::Mutex<(String, u64)>,
     pub(super) total: u64,
     pub(super) etag: String,
+}
+impl RangeSource for Source {
+    fn client(&self) -> &HFClient {
+        &self.client
+    }
+    fn total(&self) -> u64 {
+        self.total
+    }
+    fn etag(&self) -> &str {
+        &self.etag
+    }
+    async fn stream(&self, start: u64, end: u64) -> Result<ChunkStream, RangeError> {
+        let response = self.fetch(Some(&format!("bytes={start}-{end}"))).await?;
+        if response.status() == reqwest::StatusCode::OK {
+            return Err(RangeError::Unsupported);
+        }
+        let response = self
+            .client
+            .check_response(response, None, crate::error::NotFoundContext::Generic)
+            .await?;
+        let expected = format!("bytes {start}-{end}/{}", self.total);
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+            || response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                != Some(expected.as_str())
+        {
+            return Err(HFError::malformed_response("unexpected Content-Range for parallel download").into());
+        }
+        let mut offset = start;
+        Ok(Box::pin(
+            response
+                .bytes_stream()
+                .map_ok(move |bytes| {
+                    let start = offset;
+                    offset += bytes.len() as u64;
+                    (start, bytes)
+                })
+                .map_err(HFError::from),
+        ))
+    }
 }
 impl Source {
     pub(crate) fn new(client: HFClient, original: String, resolved: String, total: u64, etag: String) -> Self {

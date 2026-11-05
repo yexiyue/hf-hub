@@ -1,0 +1,116 @@
+use std::time::Duration;
+
+use xet::error::XetError;
+use xet::xet_session::{XetDownloadStreamGroup, XetFileInfo, XetUnorderedDownloadStream};
+
+use super::{ChunkStream, RangeError, RangeSource};
+use crate::HFClient;
+use crate::error::{HFError, XetOperation};
+
+pub(crate) struct Source {
+    client: HFClient,
+    group: XetDownloadStreamGroup,
+    hash: String,
+    total: u64,
+    etag: String,
+}
+
+impl Source {
+    pub(crate) fn new(client: HFClient, group: XetDownloadStreamGroup, hash: String, total: u64, etag: String) -> Self {
+        Self {
+            client,
+            group,
+            hash,
+            total,
+            etag,
+        }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = self.group.abort();
+    }
+}
+
+struct Stream {
+    inner: XetUnorderedDownloadStream,
+    first_deadline: Option<tokio::time::Instant>,
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.inner.cancel();
+    }
+}
+
+impl RangeSource for Source {
+    fn ranges_per_request(&self) -> usize {
+        usize::MAX
+    }
+    fn client(&self) -> &HFClient {
+        &self.client
+    }
+    fn total(&self) -> u64 {
+        self.total
+    }
+    fn etag(&self) -> &str {
+        &self.etag
+    }
+    async fn stream(&self, start: u64, end: u64) -> Result<ChunkStream, RangeError> {
+        let first_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let stream = tokio::time::timeout_at(
+            first_deadline,
+            self.group
+                .download_unordered_stream(XetFileInfo::new(self.hash.clone(), self.total), Some(start..end + 1)),
+        )
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
+        let stream = Stream {
+            inner: stream,
+            first_deadline: Some(first_deadline),
+        };
+        Ok(Box::pin(futures::stream::try_unfold(stream, move |mut stream| async move {
+            let deadline = stream
+                .first_deadline
+                .take()
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(90));
+            let next = tokio::time::timeout_at(deadline, stream.inner.next())
+                .await
+                .map_err(|_| timeout())?
+                .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
+            let next = next
+                .map(|(offset, bytes)| {
+                    // Xet offsets are relative to the requested range, unlike HTTP offsets.
+                    let offset = start
+                        .checked_add(offset)
+                        .ok_or_else(|| HFError::malformed_response("Xet fragment offset overflow"))?;
+                    Ok::<_, HFError>(((offset, bytes), stream))
+                })
+                .transpose()?;
+            Ok(next)
+        })))
+    }
+}
+
+pub(crate) fn timeout() -> HFError {
+    HFError::xet(XetOperation::StreamDownload, XetError::Timeout("Xet request timed out".into()))
+}
+
+pub(crate) fn can_fallback(error: &HFError) -> bool {
+    match error {
+        HFError::Xet { source, .. } => source.downcast_ref::<XetError>().is_some_and(|error| {
+            matches!(
+                error,
+                XetError::Network(_)
+                    | XetError::Timeout(_)
+                    | XetError::NotFound(_)
+                    | XetError::Configuration(_)
+                    | XetError::Authentication(_)
+            )
+        }),
+        HFError::RepoNotFound { .. } | HFError::EntryNotFound { .. } | HFError::Json(_) => true,
+        HFError::Http { context } => matches!(context.status.as_u16(), 404 | 405 | 410 | 501) || error.is_transient(),
+        _ => error.is_transient(),
+    }
+}

@@ -6,7 +6,8 @@ Fork: https://github.com/yexiyue/hf-hub, branch `codex/resumable-http-downloads`
 Consumers pin a full Git revision. See the repository's `FORK.md` for the patch inventory,
 validation and crates.io publication restrictions.
 
-This fork adds explicit HTTP selection, bounded parallel ranges, validated resumable checkpoints
-and metadata redirect handling. It preserves the upstream cache layout and blob locks.
-It does not implement Xet sparse-file resumption or claim that reconstruction progress equals
-network transfer progress. The Apache-2.0 license is included alongside this notice.
+This fork adds HTTP selection/fallback, resumable HTTP and Xet transfers, validated range checkpoints
+and metadata redirect handling. It uses hf-xet >=1.8 unordered streams, tracks actual offsets and
+persists only confirmed contiguous prefixes in each checkpoint chunk. Unmarked sparse files are
+not treated as resumable prefixes. It preserves upstream cache layout and blob locks, and keeps
+reconstruction progress distinct from network transfer progress. Apache-2.0 is included alongside.

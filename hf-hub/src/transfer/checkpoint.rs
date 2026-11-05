@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +9,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::CHECKPOINT_BYTES;
-use crate::error::HFResult;
+use super::coverage::Coverage;
+use crate::error::{HFError, HFResult};
 use crate::progress::{DownloadEvent, EmitEvent, FileProgress, FileStatus, Progress};
 
 pub(super) fn checkpoint_path(path: &Path) -> PathBuf {
@@ -41,18 +43,23 @@ pub(super) struct Journal {
     pub(super) path: PathBuf,
     pub(super) plan: Mutex<Plan>,
     pub(super) observed: AtomicU64,
+    pub(super) total: u64,
     pub(super) progress: Option<Progress>,
     pub(super) filename: String,
     pub(super) checkpoint_failed: Arc<AtomicBool>,
 }
 impl Journal {
+    pub(super) fn locked(&self) -> HFResult<std::sync::MutexGuard<'_, Plan>> {
+        self.plan
+            .lock()
+            .map_err(|_| HFError::Io(std::io::Error::other("download checkpoint unavailable")))
+    }
     pub(super) fn emit(&self) {
-        let total = self.plan.lock().unwrap().total;
         self.progress.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: self.filename.clone(),
                 bytes_completed: self.observed.load(Ordering::Relaxed),
-                total_bytes: total,
+                total_bytes: self.total,
                 status: FileStatus::InProgress,
             }],
         });
@@ -60,46 +67,68 @@ impl Journal {
 }
 pub(super) struct Writer {
     file: File,
-    index: usize,
-    position: u64,
+    coverage: HashMap<usize, Coverage>,
     journal: Arc<Journal>,
-    saved: u64,
+    written: u64,
     last_save: Instant,
 }
 impl Writer {
-    pub(super) fn open(path: &Path, index: usize, journal: Arc<Journal>) -> HFResult<Self> {
-        let plan = journal.plan.lock().unwrap();
-        let position = plan.completed[index];
-        let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-        file.seek(SeekFrom::Start(index as u64 * plan.chunk + position))?;
+    pub(super) fn open(path: &Path, indices: &[usize], journal: Arc<Journal>) -> HFResult<Self> {
+        let plan = journal.locked()?;
+        let coverage = indices
+            .iter()
+            .map(|&index| (index, Coverage::new(plan.completed[index])))
+            .collect();
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
         drop(plan);
         Ok(Self {
             file,
-            index,
-            position,
+            coverage,
             journal,
-            saved: position,
+            written: 0,
             last_save: Instant::now(),
         })
     }
     pub(super) fn save(&mut self) -> HFResult<()> {
-        if self.position == self.saved {
+        if self.written == 0 {
             return Ok(());
         }
         self.file.sync_data()?;
-        let mut plan = self.journal.plan.lock().unwrap();
-        plan.completed[self.index] = self.position;
+        let mut plan = self.journal.locked()?;
+        for (&index, coverage) in &self.coverage {
+            plan.completed[index] = coverage.prefix();
+        }
         plan.save(&self.journal.path)?;
-        self.saved = self.position;
+        self.written = 0;
         self.last_save = Instant::now();
         Ok(())
     }
-    pub(super) fn write(&mut self, bytes: &[u8]) -> HFResult<()> {
+    pub(super) fn complete(&self) -> HFResult<bool> {
+        let plan = self.journal.locked()?;
+        Ok(self
+            .coverage
+            .iter()
+            .all(|(&index, coverage)| coverage.prefix() == plan.length(index)))
+    }
+    pub(super) fn write(&mut self, mut offset: u64, mut bytes: &[u8]) -> HFResult<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
         self.file.write_all(bytes)?;
-        self.position += bytes.len() as u64;
-        self.journal.observed.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.written += bytes.len() as u64;
+        while !bytes.is_empty() {
+            let index = (offset / super::CHUNK) as usize;
+            let start = offset % super::CHUNK;
+            let count = bytes.len().min((super::CHUNK - start) as usize);
+            let coverage = self
+                .coverage
+                .get_mut(&index)
+                .ok_or_else(|| HFError::malformed_response("download fragment outside its planned range"))?;
+            let increment = coverage.insert(start, start + count as u64)?;
+            self.journal.observed.fetch_add(increment, Ordering::Relaxed);
+            bytes = &bytes[count..];
+            offset += count as u64;
+        }
         self.journal.emit();
-        if self.position - self.saved >= CHECKPOINT_BYTES || self.last_save.elapsed() >= Duration::from_secs(1) {
+        if self.written >= CHECKPOINT_BYTES || self.last_save.elapsed() >= Duration::from_secs(1) {
             self.save()?;
         }
         Ok(())
@@ -107,7 +136,6 @@ impl Writer {
 }
 impl Drop for Writer {
     fn drop(&mut self) {
-        // Dropping a transfer (pause/cancel) checkpoints all bytes already written.
         if let Err(error) = self.save() {
             self.journal.checkpoint_failed.store(true, Ordering::Relaxed);
             tracing::error!(%error, "range checkpoint failed");

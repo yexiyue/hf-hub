@@ -563,6 +563,33 @@ async fn xet_upload_inner(
 
 #[cfg(not(target_family = "wasm"))]
 impl<T: RepoType> HFRepository<T> {
+    pub(crate) async fn resumable_xet_source(
+        &self,
+        revision: &str,
+        hash: String,
+        total: u64,
+        etag: String,
+    ) -> HFResult<crate::transfer::XetSource> {
+        let repo_path = self.repo_path();
+        let token_url = repo_xet_token_url(&self.hf_client, "read", &repo_path, self.repo_type.plural(), revision);
+        let conn = fetch_xet_connection_info(
+            &self.hf_client,
+            &token_url,
+            Some(&repo_path),
+            crate::error::NotFoundContext::Repo,
+        )
+        .await?;
+        let group = self
+            .new_download_stream_group_builder()?
+            .with_endpoint(conn.endpoint)
+            .with_token_info(conn.access_token, conn.expiration_unix_epoch)
+            .with_token_refresh_url(token_url, self.hf_client.auth_headers())
+            .build()
+            .await
+            .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
+        Ok(crate::transfer::XetSource::new(self.hf_client.clone(), group, hash, total, etag))
+    }
+
     pub(crate) async fn xet_download_to_local_dir(
         &self,
         revision: &str,
@@ -638,80 +665,6 @@ impl<T: RepoType> HFRepository<T> {
         emit_remaining_completes(progress, &tracked);
 
         Ok(dest_path)
-    }
-
-    pub(crate) async fn xet_download_to_blob(
-        &self,
-        revision: &str,
-        filename: &str,
-        file_hash: &str,
-        file_size: u64,
-        path: &std::path::Path,
-        progress: &Option<Progress>,
-    ) -> HFResult<()> {
-        let repo_path = self.repo_path();
-        let api_segment = self.repo_type.plural();
-        let token_url = repo_xet_token_url(&self.hf_client, "read", &repo_path, api_segment, revision);
-        let conn = fetch_xet_connection_info(
-            &self.hf_client,
-            &token_url,
-            Some(&repo_path),
-            crate::error::NotFoundContext::Repo,
-        )
-        .await?;
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let incomplete_path = PathBuf::from(format!("{}.incomplete", path.display()));
-
-        let (session, generation) = self.hf_client.xet_session()?;
-        let group = match session.new_file_download_group() {
-            Ok(b) => b,
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
-                self.hf_client
-                    .xet_session()?
-                    .0
-                    .new_file_download_group()
-                    .map_err(|e| HFError::xet(XetOperation::Download, e))?
-            },
-        }
-        .with_endpoint(conn.endpoint.clone())
-        .with_token_info(conn.access_token.clone(), conn.expiration_unix_epoch)
-        .with_token_refresh_url(token_url, self.hf_client.auth_headers())
-        .build()
-        .await
-        .map_err(|e| HFError::xet(XetOperation::Download, e))?;
-
-        let file_info = XetFileInfo::new(file_hash.to_string(), file_size);
-
-        let handle = group
-            .download_file_to_path(file_info, incomplete_path.clone())
-            .await
-            .map_err(|e| HFError::xet(XetOperation::Download, e))?;
-
-        let tracked = Arc::new(vec![TrackedDownload {
-            handle,
-            filename: filename.to_string(),
-            file_size,
-            complete_emitted: AtomicBool::new(false),
-        }]);
-        let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
-
-        let result = group.finish().await;
-        if let Some(h) = poll_handle {
-            h.abort();
-            // Stop in-flight callbacks before emitting the final aggregate snapshot.
-            let _ = h.await;
-        }
-        let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
-        progress.emit(download_aggregate_progress(&report.progress));
-        emit_remaining_completes(progress, &tracked);
-
-        std::fs::rename(&incomplete_path, path)?;
-        Ok(())
     }
 
     pub(crate) async fn xet_download_batch(
