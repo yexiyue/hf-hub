@@ -25,7 +25,8 @@ impl RangeSource for Source {
     }
     async fn stream(&self, start: u64, end: u64) -> Result<ChunkStream, RangeError> {
         let response = self.fetch(Some(&format!("bytes={start}-{end}"))).await?;
-        if response.status() == reqwest::StatusCode::OK {
+        let whole_file = response.status() == reqwest::StatusCode::OK && start == 0 && end + 1 == self.total;
+        if response.status() == reqwest::StatusCode::OK && !whole_file {
             return Err(RangeError::Unsupported);
         }
         let response = self
@@ -33,12 +34,13 @@ impl RangeSource for Source {
             .check_response(response, None, crate::error::NotFoundContext::Generic)
             .await?;
         let expected = format!("bytes {start}-{end}/{}", self.total);
-        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-            || response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                != Some(expected.as_str())
+        if !whole_file
+            && (response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                || response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    != Some(expected.as_str()))
         {
             return Err(HFError::malformed_response("unexpected Content-Range for parallel download").into());
         }
