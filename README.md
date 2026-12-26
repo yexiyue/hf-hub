@@ -1,3 +1,14 @@
+# talechime-hf-hub
+
+Unofficial TaleChime fork of hf-hub 1.0.0 with resumable HTTP and Xet downloads.
+See [SOURCE.md](SOURCE.md) for provenance and changes. The Rust library name remains `hf_hub`.
+
+```toml
+hf-hub = { package = "talechime-hf-hub", version = "1.0.1", features = ["rustls-tls"] }
+```
+
+## Upstream documentation
+
 # hf-hub
 
 Rust client for the [Hugging Face Hub API](https://huggingface.co/docs/hub/api).

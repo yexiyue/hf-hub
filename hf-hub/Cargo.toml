@@ -1,16 +1,19 @@
 [package]
-name = "hf-hub"
-version = "1.0.0"
+name = "talechime-hf-hub"
+version = "1.0.1"
 edition = "2024"
-description = "Rust client for the Hugging Face Hub API"
+description = "TaleChime fork of hf-hub with resumable HTTP and Xet downloads"
 license = "Apache-2.0"
-repository = "https://github.com/huggingface/hf-hub"
-homepage = "https://github.com/huggingface/hf-hub"
-documentation = "https://docs.rs/hf-hub"
+repository = "https://github.com/yexiyue/hf-hub"
+homepage = "https://github.com/yexiyue/hf-hub"
+documentation = "https://docs.rs/talechime-hf-hub"
 
 [package.metadata.docs.rs]
 features = ["blocking"]
 rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+name = "hf_hub"
 
 [dependencies]
 bytes = "1"

@@ -6,7 +6,7 @@ publish = false
 autoexamples = false
 
 [dependencies]
-hf-hub = { path = "../hf-hub" }
+hf-hub = { package = "talechime-hf-hub", path = "../hf-hub" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }
 futures = "0.3"
 tempfile = "3"
