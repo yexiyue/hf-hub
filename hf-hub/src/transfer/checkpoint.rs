@@ -20,6 +20,8 @@ pub(super) fn checkpoint_path(path: &Path) -> PathBuf {
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     pub(super) version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scope: Option<String>,
     pub(super) total: u64,
     pub(super) chunk: u64,
     pub(super) etag: String,
@@ -42,6 +44,8 @@ impl Plan {
 pub(super) struct Journal {
     pub(super) path: PathBuf,
     pub(super) plan: Mutex<Plan>,
+    pub(super) attempt: Option<super::Attempt>,
+    pub(super) durable: AtomicU64,
     pub(super) observed: AtomicU64,
     pub(super) total: u64,
     pub(super) progress: Option<Progress>,
@@ -55,6 +59,9 @@ impl Journal {
             .map_err(|_| HFError::Io(std::io::Error::other("download checkpoint unavailable")))
     }
     pub(super) fn emit(&self) {
+        if let Some(a) = &self.attempt {
+            a.emit(self.observed.load(Ordering::Relaxed), self.durable.load(Ordering::Relaxed));
+        }
         self.progress.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: self.filename.clone(),
@@ -99,6 +106,11 @@ impl Writer {
             plan.completed[index] = coverage.prefix();
         }
         plan.save(&self.journal.path)?;
+        self.journal.durable.store(plan.completed.iter().sum(), Ordering::Relaxed);
+        drop(plan);
+        if self.journal.attempt.is_some() {
+            self.journal.emit();
+        }
         self.written = 0;
         self.last_save = Instant::now();
         Ok(())

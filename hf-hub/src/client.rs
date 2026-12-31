@@ -129,6 +129,8 @@ pub(crate) struct HFClientInner {
     pub(crate) checkpoint_failed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) endpoint: String,
     pub(crate) token: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) explicit_anonymous: bool,
     pub(crate) cache_dir: std::path::PathBuf,
     pub(crate) cache_enabled: bool,
     pub(crate) xet_state: std::sync::Mutex<crate::xet::XetState>,
@@ -260,6 +262,18 @@ impl HFClientBuilder {
 
         let _ = url::Url::parse(&endpoint)?;
 
+        #[cfg(not(target_family = "wasm"))]
+        let explicit_anonymous = matches!(self.token, TokenConfig::Explicit(None))
+            && self.client.is_none()
+            && self.headers.as_ref().is_none_or(|h| {
+                ![
+                    reqwest::header::AUTHORIZATION,
+                    reqwest::header::COOKIE,
+                    reqwest::header::PROXY_AUTHORIZATION,
+                ]
+                .into_iter()
+                .any(|k| h.contains_key(k))
+            });
         let token = match self.token {
             TokenConfig::Discover => resolve_token(),
             TokenConfig::Explicit(token) => token,
@@ -312,6 +326,8 @@ impl HFClientBuilder {
                 client,
                 #[cfg(not(target_family = "wasm"))]
                 no_redirect_client,
+                #[cfg(not(target_family = "wasm"))]
+                explicit_anonymous,
                 retry_config,
                 download_connections: self.download_connections,
                 checkpoint_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{HFError, HFResult};
 use crate::progress::Progress;
+use crate::repository::pinned::Attempt;
 
 mod http;
 pub(crate) use http::{Source as HttpSource, body_url};
@@ -73,8 +74,19 @@ pub(crate) async fn download(
     progress: &Option<Progress>,
     force: bool,
 ) -> HFResult<bool> {
+    download_observed(source, path, filename, progress, force, None).await
+}
+pub(crate) async fn download_observed(
+    source: &impl RangeSource,
+    path: &Path,
+    filename: &str,
+    progress: &Option<Progress>,
+    force: bool,
+    attempt: Option<Attempt>,
+) -> HFResult<bool> {
     let total = source.total();
-    let etag = source.etag();
+    let etag = attempt.as_ref().map_or_else(|| source.etag(), |a| a.digest.as_str());
+    let version = if attempt.is_some() { 2 } else { 1 };
     let saved_path = checkpoint_path(path);
     if force {
         if saved_path.exists() {
@@ -86,24 +98,61 @@ pub(crate) async fn download(
     if count > MAX_CHUNKS {
         return Err(HFError::InvalidParameter("model has too many download ranges".into()));
     }
-    let plan = if saved_path.exists() {
-        if std::fs::metadata(&saved_path)?.len() > 4 * 1024 * 1024 {
-            return Err(HFError::malformed_response("download checkpoint too large"));
+    let scope = attempt.as_ref().map(|a| a.identity.clone());
+    let existing = if saved_path.try_exists()? {
+        let parsed = if std::fs::metadata(&saved_path)?.len() <= 4 * 1024 * 1024 {
+            serde_json::from_reader::<_, Plan>(File::open(&saved_path)?).ok()
+        } else {
+            None
+        };
+        let file_len = if path.try_exists()? {
+            Some(std::fs::metadata(path)?.len())
+        } else {
+            None
+        };
+        let valid = parsed.filter(|plan| {
+            let Some(len) = file_len else {
+                return false;
+            };
+            (plan.version == version && plan.scope == scope
+                || (version == 2 && plan.version == 1 && plan.scope.is_none()))
+                && len <= total
+                && plan.total == total
+                && plan.etag == etag
+                && plan.chunk == CHUNK
+                && plan.completed.len() == count as usize
+                && plan
+                    .completed
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &n)| n <= plan.length(i) && (n == 0 || i as u64 * CHUNK + n <= len))
+        });
+        if valid.is_none() {
+            if attempt.is_none() {
+                return Err(HFError::malformed_response("invalid download range checkpoint"));
+            }
+            let quarantine = tempfile::Builder::new()
+                .prefix(".unrecognized-")
+                .tempdir_in(
+                    saved_path
+                        .parent()
+                        .ok_or_else(|| HFError::malformed_response("missing cache root"))?,
+                )?
+                .keep();
+            std::fs::rename(&saved_path, quarantine.join("checkpoint"))?;
+            if file_len.is_some() {
+                std::fs::rename(path, quarantine.join("partial"))?;
+            }
         }
-        let plan: Plan = serde_json::from_reader(File::open(&saved_path)?)?;
-        let file_len = std::fs::metadata(path)?.len();
-        if plan.version != 1
-            || plan.total != total
-            || plan.etag != etag
-            || plan.chunk != CHUNK
-            || plan.completed.len() != count as usize
-            || plan
-                .completed
-                .iter()
-                .enumerate()
-                .any(|(i, &n)| n > plan.length(i) || (n > 0 && i as u64 * CHUNK + n > file_len))
-        {
-            return Err(HFError::malformed_response("invalid download range checkpoint"));
+        valid
+    } else {
+        None
+    };
+    let plan = if let Some(mut plan) = existing {
+        if plan.version != version {
+            plan.version = version;
+            plan.scope = scope;
+            plan.save(&saved_path)?;
         }
         plan
     } else {
@@ -111,7 +160,8 @@ pub(crate) async fn download(
         File::create(path)?.sync_all()?;
         let completed = vec![0; count as usize];
         let plan = Plan {
-            version: 1,
+            version,
+            scope,
             total,
             chunk: CHUNK,
             etag: etag.into(),
@@ -125,6 +175,8 @@ pub(crate) async fn download(
     let journal = Arc::new(Journal {
         path: saved_path,
         plan: Mutex::new(plan),
+        attempt,
+        durable: AtomicU64::new(initial),
         observed: AtomicU64::new(initial),
         total,
         progress: progress.clone(),
@@ -213,7 +265,7 @@ async fn range(
         (remaining, offset, end)
     };
     let mut stream = source.stream(offset, end).await?;
-    let mut writer = Writer::open(path, &remaining, journal)?;
+    let mut writer = Writer::open(path, &remaining, journal.clone())?;
     let mut received = 0;
     while let Some((position, bytes)) = stream.try_next().await? {
         let chunk_end = position
@@ -222,6 +274,9 @@ async fn range(
         received += bytes.len() as u64;
         if position < offset || chunk_end > end + 1 || received > end - offset + 1 {
             return Err(HFError::malformed_response("download range exceeded expected length").into());
+        }
+        if let Some(a) = journal.attempt.as_ref() {
+            a.received(bytes.len() as u64);
         }
         writer.write(position, &bytes)?;
     }

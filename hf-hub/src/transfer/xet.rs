@@ -64,7 +64,7 @@ impl RangeSource for Source {
                 .download_unordered_stream(XetFileInfo::new(self.hash.clone(), self.total), Some(start..end + 1)),
         )
         .await
-        .map_err(|_| timeout())?
+        .map_err(|_| HFError::OutputDeadline)?
         .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
         let stream = Stream {
             inner: stream,
@@ -75,9 +75,8 @@ impl RangeSource for Source {
                 .first_deadline
                 .take()
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(90));
-            let next = tokio::time::timeout_at(deadline, stream.inner.next())
-                .await
-                .map_err(|_| timeout())?
+            let next = wait_for_output(deadline, stream.inner.next())
+                .await?
                 .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
             let next = next
                 .map(|(offset, bytes)| {
@@ -99,6 +98,7 @@ pub(crate) fn timeout() -> HFError {
 
 pub(crate) fn can_fallback(error: &HFError) -> bool {
     match error {
+        HFError::OutputDeadline => true,
         HFError::Xet { source, .. } => source.downcast_ref::<XetError>().is_some_and(|error| {
             matches!(
                 error,
@@ -112,5 +112,29 @@ pub(crate) fn can_fallback(error: &HFError) -> bool {
         HFError::RepoNotFound { .. } | HFError::EntryNotFound { .. } | HFError::Json(_) => true,
         HFError::Http { context } => matches!(context.status.as_u16(), 404 | 405 | 410 | 501) || error.is_transient(),
         _ => error.is_transient(),
+    }
+}
+
+async fn wait_for_output<T>(
+    deadline: tokio::time::Instant,
+    next: impl std::future::Future<Output = T>,
+) -> Result<T, HFError> {
+    tokio::time::timeout_at(deadline, next)
+        .await
+        .map_err(|_| HFError::OutputDeadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{can_fallback, wait_for_output};
+    use crate::error::HFError;
+
+    #[tokio::test(start_paused = true)]
+    async fn output_deadline_is_distinct_from_network_timeout() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        let error = wait_for_output(deadline, std::future::pending::<()>()).await.unwrap_err();
+        assert!(matches!(error, HFError::OutputDeadline));
+        assert!(can_fallback(&error));
+        assert!(!can_fallback(&HFError::IntegrityMismatch));
     }
 }

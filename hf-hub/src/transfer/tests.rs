@@ -210,6 +210,7 @@ fn fallback_excludes_cancellation_integrity_and_disk_failures() {
 fn xet_batches_keep_completed_and_partial_ranges_separate() {
     let plan = Plan {
         version: 1,
+        scope: None,
         total: 32,
         chunk: 4,
         etag: "test".into(),

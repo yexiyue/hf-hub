@@ -90,6 +90,13 @@ fn format_http_detail(ctx: &HttpErrorContext) -> String {
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum HFError {
+    /// The reconstructed stream did not produce output in time.
+    #[error("Xet reconstruction output deadline exceeded")]
+    OutputDeadline,
+    /// The trusted content identity did not match the downloaded file.
+    #[error("pinned resource integrity mismatch")]
+    IntegrityMismatch,
+
     /// Non-success HTTP response that was not mapped to a more specific
     /// variant.
     #[error("HTTP error: {}{}", .context.status, format_http_detail(.context))]

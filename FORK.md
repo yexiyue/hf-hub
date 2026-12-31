@@ -44,3 +44,11 @@ cargo test -p talechime-backends --no-default-features --lib --test downloads_hf
 2026-11-05 核对：Rust [#196](https://github.com/huggingface/hf-hub/issues/196) / [#170](https://github.com/huggingface/hf-hub/pull/170) 讨论续传，[#163](https://github.com/huggingface/hf-hub/issues/163) 讨论镜像 ETag；Python [#4400](https://github.com/huggingface/huggingface_hub/pull/4400) 已合并网络/重建双进度。应用需求和上游议题拆开评审，逐项上游化后删除对应补丁；升级基线必须重跑上述回归。
 
 Git fork 解决源码维护和构建复现，不解决 crates.io 发布：Cargo 发布会去掉 Git 来源，当前额外 API 不能由 registry 同名 1.0.0 提供。SDK 发布前须等待上游正式版本，或发布独立命名的补丁 crate 并同步更新发布流程；不能直接发布依赖这些 API 的当前 TaleChime 包。
+
+## 2026-12-31 固定清单入口
+
+`codex/pinned-file-transfers` 基于 `91915bf8fc5b394352411ef6d839759d369e3f41`。原生 `repository::pinned` 复用分片和锁，允许显式匿名调用者按固定 resolve 路径获取无专有头的文件。普通文件拒绝跨源跳转。内容核验以调用方的 SHA-256 和长度为准，Git blob 同时复核对象 ID。以临时目标替换快照。v2 断点绑定原始资源路径、版本和摘要，校验后接纳匹配的 v1 SHA-256 前缀，无法识别的记录隔离保留。
+
+按尝试观察逻辑覆盖、已同步量和校验量。HTTP 报告实际文件响应载荷，Xet 1.8 乱序流没有网络报告，保留未知。前述聚合事件仅适用于文件组。首片段和后续重建期限归类为 OutputDeadline。SDK 可据此区分无输出和网络读取超时。通用 download_file 保留 Hub 元数据要求。
+
+macOS 回环使用 NO_PROXY=localhost,127.0.0.1,::1，避免代理将端口拒绝变为 502。运行 cargo test --locked -p talechime-hf-hub --all-features、全特性 Clippy 和 rustdoc。回环证明缓存发布、旧断点、错误响应及并发锁行为，不代表三平台实机或公网吞吐。

@@ -8,12 +8,17 @@ use crate::error::{HFError, HFResult};
 /// metadata request. Credentials are removed after construction for other origins.
 pub(crate) struct Source {
     pub(super) client: HFClient,
+    pub(crate) plain: bool,
+    pub(crate) sequential: bool,
     original: String,
     url: tokio::sync::Mutex<(String, u64)>,
     pub(super) total: u64,
     pub(super) etag: String,
 }
 impl RangeSource for Source {
+    fn ranges_per_request(&self) -> usize {
+        if self.sequential { usize::MAX } else { 1 }
+    }
     fn client(&self) -> &HFClient {
         &self.client
     }
@@ -24,7 +29,21 @@ impl RangeSource for Source {
         &self.etag
     }
     async fn stream(&self, start: u64, end: u64) -> Result<ChunkStream, RangeError> {
-        let response = self.fetch(Some(&format!("bytes={start}-{end}"))).await?;
+        let range = format!("bytes={start}-{end}");
+        let response = self.fetch((!self.sequential).then_some(range.as_str())).await?;
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|v| v != "identity")
+        {
+            return Err(HFError::malformed_response("unexpected transfer encoding").into());
+        }
+        if response.status().is_success()
+            && response.status() != reqwest::StatusCode::OK
+            && response.content_length().is_some_and(|len| len != end - start + 1)
+        {
+            return Err(HFError::malformed_response("unexpected range response size").into());
+        }
         let whole_file = response.status() == reqwest::StatusCode::OK && start == 0 && end + 1 == self.total;
         if response.status() == reqwest::StatusCode::OK && !whole_file {
             return Err(RangeError::Unsupported);
@@ -61,6 +80,8 @@ impl Source {
     pub(crate) fn new(client: HFClient, original: String, resolved: String, total: u64, etag: String) -> Self {
         Self {
             client,
+            plain: false,
+            sequential: false,
             original,
             url: tokio::sync::Mutex::new((resolved, 0)),
             total,
@@ -70,7 +91,7 @@ impl Source {
     pub(crate) async fn fetch(&self, range: Option<&str>) -> HFResult<reqwest::Response> {
         let (url, generation) = self.url.lock().await.clone();
         let response = self.send(&url, range).await?;
-        if response.status() != reqwest::StatusCode::FORBIDDEN || url == self.original {
+        if self.plain || response.status() != reqwest::StatusCode::FORBIDDEN || url == self.original {
             return Ok(response);
         }
         drop(response);
@@ -100,9 +121,32 @@ impl Source {
         }
         let url = current.0.clone();
         drop(current);
-        self.send(&url, range).await.map_err(Into::into)
+        self.send(&url, range).await
     }
-    async fn send(&self, url: &str, range: Option<&str>) -> Result<reqwest::Response, reqwest::Error> {
+    async fn send(&self, url: &str, range: Option<&str>) -> HFResult<reqwest::Response> {
+        if self.plain {
+            let mut current = reqwest::Url::parse(url)?;
+            for _ in 0..=10 {
+                let mut request = self
+                    .client
+                    .no_redirect_client()
+                    .get(current.clone())
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity");
+                if let Some(value) = range {
+                    request = request.header(reqwest::header::RANGE, value);
+                }
+                let response = request.send().await?;
+                if !response.status().is_redirection() {
+                    return Ok(response);
+                }
+                let next = reqwest::Url::parse(&body_url(&response)?)?;
+                if current.origin() != next.origin() {
+                    return Err(HFError::malformed_response("cross-origin file redirect"));
+                }
+                current = next;
+            }
+            return Err(HFError::malformed_response("too many file redirects"));
+        }
         let mut builder = self
             .client
             .http_client()
@@ -125,7 +169,7 @@ impl Source {
                 request.headers_mut().remove(name);
             }
         }
-        self.client.http_client().execute(request).await
+        Ok(self.client.http_client().execute(request).await?)
     }
 }
 pub(crate) fn body_url(response: &reqwest::Response) -> HFResult<String> {

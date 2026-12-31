@@ -24,6 +24,8 @@ pub mod diff;
 pub mod download;
 pub mod files;
 pub mod listing;
+#[cfg(not(target_family = "wasm"))]
+pub mod pinned;
 pub mod repo_type;
 pub mod upload;
 

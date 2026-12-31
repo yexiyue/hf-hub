@@ -2,7 +2,7 @@
 
 Upstream: https://github.com/huggingface/hf-hub at
 `dcf865adacf7cbb750038d6521deb16c670ffd42` (hf-hub 1.0.0), Apache-2.0.
-Fork: https://github.com/yexiyue/hf-hub, branch `codex/resumable-http-downloads`.
+Fork: https://github.com/yexiyue/hf-hub, branch `codex/pinned-file-transfers`.
 Consumers pin a full Git revision. See the repository's `FORK.md` for the patch inventory,
 validation and crates.io publication restrictions.
 
