@@ -43,7 +43,9 @@ pub enum Phase {
     Complete,
 }
 
-/// Absolute per-file counters. Payload is unknown for the unordered Xet API.
+/// Absolute per-file counters. Network counts HTTP body bytes or the Xet
+/// session's reported transfer payload, excluding headers and protocol overhead.
+/// This is not wire usage and can differ from reconstructed length.
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub phase: Phase,
@@ -79,6 +81,12 @@ impl Attempt {
             },
         }
     }
+    pub(crate) fn update_payload(&self, bytes: u64) -> bool {
+        self.network.fetch_max(bytes, Ordering::Relaxed) < bytes
+    }
+    fn payload(&self) -> Option<u64> {
+        self.sample.network.map(|_| self.network.load(Ordering::Relaxed))
+    }
     pub(crate) fn received(&self, count: u64) {
         if self.sample.phase == Phase::Http {
             self.network.fetch_add(count, Ordering::Relaxed);
@@ -88,7 +96,7 @@ impl Attempt {
         (self.observe)(Sample {
             covered,
             durable,
-            network: self.sample.network.map(|_| self.network.load(Ordering::Relaxed)),
+            network: self.payload(),
             ..self.sample
         });
     }
@@ -263,6 +271,7 @@ impl<T: RepoType> HFRepository<T> {
                     )
                     .await
                     .map_err(|_| transfer::xet_timeout())??;
+                    attempt.sample.network = Some(0);
                     transfer::download_observed(&source, &part, file.filename, &None, false, Some(attempt.clone()))
                         .await
                 }
@@ -307,7 +316,7 @@ impl<T: RepoType> HFRepository<T> {
             }
             (attempt.observe)(Sample {
                 phase: Phase::Publishing,
-                network: None,
+                network: attempt.payload(),
                 covered: file.size,
                 durable: file.size,
                 verified: file.size,
@@ -319,7 +328,7 @@ impl<T: RepoType> HFRepository<T> {
         publish(&blob, &snapshot)?;
         (attempt.observe)(Sample {
             phase: Phase::Complete,
-            network: None,
+            network: attempt.payload(),
             covered: file.size,
             durable: file.size,
             verified: file.size,
@@ -366,7 +375,7 @@ async fn verify(path: &Path, file: PinnedFile<'_>, git: Option<&str>, attempt: &
             covered: file.size,
             durable: file.size,
             verified,
-            network: None,
+            network: attempt.payload(),
             ..attempt.sample
         });
         let n = input.read(&mut buf).await?;

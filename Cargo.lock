@@ -2780,6 +2780,9 @@ dependencies = [
  "tracing",
  "url",
  "wasm-bindgen-futures",
+ "xet-client",
+ "xet-data",
+ "xet-runtime",
 ]
 
 [[package]]

@@ -44,6 +44,8 @@ struct XetTokenResponse {
 
 #[derive(Default)]
 pub(crate) struct XetState {
+    #[cfg(not(target_family = "wasm"))]
+    transfer_context: Option<xet_runtime::core::XetContext>,
     pub(crate) session: Option<xet::xet_session::XetSession>,
     pub(crate) generation: u64,
 }
@@ -579,15 +581,69 @@ impl<T: RepoType> HFRepository<T> {
             crate::error::NotFoundContext::Repo,
         )
         .await?;
-        let group = self
-            .new_download_stream_group_builder()?
-            .with_endpoint(conn.endpoint)
-            .with_token_info(conn.access_token, conn.expiration_unix_epoch)
-            .with_token_refresh_url(token_url, self.hf_client.auth_headers())
-            .build()
+        let session = self
+            .transfer_session(conn, token_url)
             .await
             .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
-        Ok(crate::transfer::XetSource::new(self.hf_client.clone(), group, hash, total, etag))
+        Ok(crate::transfer::XetSource::new(self.hf_client.clone(), session, hash, total, etag))
+    }
+
+    // The high-level unordered stream exposes reconstructed bytes only. Share
+    // runtime limits, but never mix the transfer counters of different files.
+    async fn transfer_session(
+        &self,
+        conn: XetConnectionInfo,
+        token_url: String,
+    ) -> Result<Arc<xet_data::processing::FileDownloadSession>, xet::error::XetError> {
+        use std::time::Duration;
+
+        use xet_client::cas_client::auth::{AuthConfig, DirectRefreshRouteTokenRefresher};
+        use xet_client::common::http_client::build_http_client;
+        use xet_data::processing::configurations::{SessionContext, TranslatorConfig};
+        use xet_runtime::config::XetConfig;
+        use xet_runtime::core::XetContext;
+
+        let ctx = {
+            let mut state = self
+                .hf_client
+                .inner
+                .xet_state
+                .lock()
+                .map_err(|_| xet::error::XetError::other("Xet session lock poisoned"))?;
+            if let Some(ctx) = &state.transfer_context {
+                ctx.clone()
+            } else {
+                let mut config = XetConfig::new();
+                config.client.connect_timeout = config.client.connect_timeout.min(Duration::from_secs(10));
+                config.client.read_timeout = config.client.read_timeout.min(Duration::from_secs(20));
+                // Let the caller handle a failed read before the output deadline.
+                config.client.retry_max_attempts = 0;
+                config.telemetry.enabled = false;
+                let ctx = XetContext::with_config(config)?;
+                state.transfer_context = Some(ctx.clone());
+                ctx
+            }
+        };
+        let id = xet::xet_session::UniqueId::new().to_string();
+        let client = build_http_client(&ctx, &id, None, Some(Arc::new(self.hf_client.auth_headers())))?;
+        let refresh = DirectRefreshRouteTokenRefresher::new(ctx.clone(), token_url, client, None);
+        let config = TranslatorConfig::new(
+            &ctx,
+            SessionContext {
+                endpoint: conn.endpoint,
+                auth: AuthConfig::maybe_new(
+                    Some(conn.access_token),
+                    Some(conn.expiration_unix_epoch),
+                    Some(Arc::new(refresh)),
+                ),
+                custom_headers: None,
+                repo_paths: vec![String::new()],
+                session_id: Some(id),
+                cache_root: None,
+            },
+        )?;
+        // Chunk cache hits would be included in transfer progress.
+        Ok(xet_data::processing::FileDownloadSession::new(Arc::new(config), None).await?)
     }
 
     pub(crate) async fn xet_download_to_local_dir(

@@ -24,13 +24,14 @@ const EXACT: &str = "206 Partial Content\r\nContent-Range: bytes 0-2/3\r\nConten
 
 async fn server(
     root: &std::path::Path,
-    replies: Vec<&'static str>,
+    replies: Vec<impl AsRef<str> + Send + 'static>,
 ) -> (HFClient, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/prefix", listener.local_addr().unwrap());
     let handle = tokio::spawn(async move {
         let mut seen = Vec::new();
         for reply in replies {
+            let reply = reply.as_ref();
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut req = Vec::new();
             while !req.ends_with(b"\r\n\r\n") {
@@ -38,7 +39,11 @@ async fn server(
             }
             let text = String::from_utf8(req).unwrap().to_lowercase();
             assert!(!text.contains("authorization:"));
-            assert!(text.contains("/prefix/team/name/resolve/012345678901234567890123456789abcdefabcd/sub/a%20b.bin "));
+            assert!(
+                [FILE.revision, "1111111111111111111111111111111111111111"]
+                    .iter()
+                    .any(|revision| text.contains(&format!("/prefix/team/name/resolve/{revision}/sub/a%20b.bin ")))
+            );
             seen.push(text);
             socket
                 .write_all(
@@ -220,4 +225,149 @@ async fn concurrent_writers_check_the_blob_under_lock() {
     assert_eq!(a.unwrap(), b.unwrap());
     let seen = task.await.unwrap();
     assert_eq!(seen.iter().filter(|s| s.starts_with("get ")).count(), 1);
+}
+
+#[tokio::test]
+async fn abrupt_exit_resumes_only_durable_bytes() {
+    use sha2::{Digest, Sha256};
+    const CHILD: &str = "HF_HUB_TEST_CRASH_CACHE";
+    const PREFIX: usize = 1024 * 1024;
+    let data = "x".repeat(PREFIX) + "abc";
+    let sha = super::hex(&Sha256::digest(data.as_bytes()));
+    let file = PinnedFile {
+        size: data.len() as u64,
+        sha256: &sha,
+        ..FILE
+    };
+    let head = format!("200 OK\r\nContent-Length: {}\r\n\r\n", file.size);
+    if let Some(cache) = std::env::var_os(CHILD) {
+        let body = format!(
+            "206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\n\r\n{}",
+            file.size - 1,
+            file.size,
+            file.size,
+            &data[..PREFIX]
+        );
+        let (client, _server) = server(std::path::Path::new(&cache), vec![head, body]).await;
+        client
+            .model("team", "name")
+            .download_pinned(file, OPTIONS, |s| {
+                if s.durable == PREFIX as u64 {
+                    std::process::exit(71);
+                }
+            })
+            .await
+            .unwrap();
+        panic!("did not exit at checkpoint");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "repository::pinned::tests::abrupt_exit_resumes_only_durable_bytes",
+        ])
+        .env(CHILD, tmp.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(71));
+    let repo = tmp.path().join("models--team--name");
+    let blob = repo.join("blobs").join(sha.as_str());
+    let snapshot = repo.join("snapshots").join(file.revision).join(file.filename);
+    assert!(!blob.exists() && !snapshot.exists());
+    let body = format!(
+        "206 Partial Content\r\nContent-Range: bytes {PREFIX}-{}/{}\r\nContent-Length: 3\r\n\r\nabc",
+        file.size - 1,
+        file.size
+    );
+    let (client, task) = server(tmp.path(), vec![head.clone(), body, head]).await;
+    let model = client.model("team", "name");
+    let path = model.download_pinned(file, OPTIONS, |_| {}).await.unwrap();
+    assert_eq!(path, snapshot);
+    assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());
+    assert_eq!(path.is_symlink(), cfg!(unix));
+    let other = PinnedFile {
+        revision: "1111111111111111111111111111111111111111",
+        ..file
+    };
+    let second = model.download_pinned(other, OPTIONS, |_| {}).await.unwrap();
+    let requests = task.await.unwrap();
+    assert!(requests[1].contains("range: bytes=1048576-1048578"));
+    assert!(requests[2].starts_with("head "));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(std::fs::read(second).unwrap(), data.as_bytes());
+    assert_eq!(std::fs::read(blob).unwrap(), data.as_bytes());
+}
+
+#[tokio::test]
+async fn stalled_cas_read_falls_back_once_before_output_deadline() {
+    use tokio::time::{Duration, timeout};
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let client = HFClient::builder()
+        .cache_dir(tmp.path())
+        .endpoint(endpoint.clone())
+        .maybe_token(None)
+        .build()
+        .unwrap();
+    let serve = tokio::spawn(async move {
+        let mut stalled = None;
+        for step in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(req).unwrap().to_lowercase();
+            let response = match step {
+                0 => format!(
+                    "200 OK\r\nX-Repo-Commit: {}\r\nETag: \"{}\"\r\nX-Xet-Hash: {}\r\nContent-Length: 3\r\n\r\n",
+                    FILE.revision,
+                    FILE.sha256,
+                    "a".repeat(64)
+                ),
+                1 => {
+                    assert!(request.contains("/xet-read-token/"));
+                    format!(
+                        "200 OK\r\nContent-Type: application/json\r\n\r\n{{\"accessToken\":\"local\",\"exp\":4102444800,\"casUrl\":\"{endpoint}\"}}"
+                    )
+                },
+                2 => {
+                    assert!(request.contains("reconstruction"), "{request}");
+                    stalled = Some(socket);
+                    continue;
+                },
+                _ => {
+                    assert!(request.contains("range: bytes=0-2"), "{request}");
+                    EXACT.into()
+                },
+            };
+            let (status, rest) = response.split_once("\r\n").unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(stalled);
+    });
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let capture = samples.clone();
+    let result = timeout(
+        Duration::from_secs(36),
+        client
+            .model("team", "name")
+            .download_pinned(FILE, OPTIONS, move |s| capture.lock().unwrap().push(s)),
+    )
+    .await
+    .unwrap();
+    if serve.is_finished() {
+        serve.await.unwrap();
+    }
+    assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"abc");
+    let samples = samples.lock().unwrap();
+    assert!(samples.iter().any(|s| s.phase == Phase::Xet && s.network.is_none()));
+    assert!(samples.iter().any(|s| s.phase == Phase::Xet && s.network == Some(0)));
+    assert!(samples.iter().all(|s| !s.output_timeout));
+    let last = samples.last().unwrap();
+    assert_eq!((last.phase, last.attempt, last.network), (Phase::Complete, 2, Some(3)));
 }

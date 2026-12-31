@@ -30,6 +30,9 @@ pub(crate) trait RangeSource: Sync {
     fn client(&self) -> &crate::HFClient;
     fn total(&self) -> u64;
     fn etag(&self) -> &str;
+    fn payload(&self) -> Option<u64> {
+        None
+    }
     fn ranges_per_request(&self) -> usize {
         1
     }
@@ -204,7 +207,17 @@ pub(crate) async fn download_observed(
         }
     }))
     .buffer_unordered(source.client().inner.download_connections);
-    while let Some(result) = transfers.next().await {
+    let observed = journal.attempt.as_ref().filter(|_| source.payload().is_some());
+    while let Some(result) = if let Some(attempt) = observed {
+        sample_while(transfers.next(), || {
+            if source.payload().is_some_and(|n| attempt.update_payload(n)) {
+                journal.emit();
+            }
+        })
+        .await
+    } else {
+        transfers.next().await
+    } {
         match result {
             Ok(()) => {},
             Err(RangeError::Unsupported) => {
@@ -224,6 +237,19 @@ pub(crate) async fn download_observed(
     }
     Ok(true)
 }
+
+// Keep sampling while reconstruction is pending. Dropping this future
+// cancels the timer along with the active streams.
+async fn sample_while<T>(next: impl std::future::Future<Output = T>, mut sample: impl FnMut()) -> T {
+    tokio::pin!(next);
+    loop {
+        tokio::select! {
+            result = &mut next => {sample();return result},
+            () = tokio::time::sleep(Duration::from_millis(100)) => sample(),
+        }
+    }
+}
+
 fn batches(plan: &Plan, maximum: usize) -> Vec<Vec<usize>> {
     let mut batches: Vec<Vec<usize>> = Vec::new();
     for index in 0..plan.completed.len() {

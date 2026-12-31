@@ -1,0 +1,25 @@
+name: Pinned transfer checks
+on:
+  push:
+    branches: [codex/pinned-file-transfers]
+
+permissions:
+  contents: read
+
+jobs:
+  transfer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      NO_PROXY: localhost,127.0.0.1,::1
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p talechime-hf-hub --all-features --lib -- repository::pinned:: transfer::

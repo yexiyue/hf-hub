@@ -1,7 +1,9 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use xet::error::XetError;
-use xet::xet_session::{XetDownloadStreamGroup, XetFileInfo, XetUnorderedDownloadStream};
+use xet::xet_session::{UniqueId, XetFileInfo};
+use xet_data::processing::{FileDownloadSession, UnorderedDownloadStream};
 
 use super::{ChunkStream, RangeError, RangeSource};
 use crate::HFClient;
@@ -9,14 +11,20 @@ use crate::error::{HFError, XetOperation};
 
 pub(crate) struct Source {
     client: HFClient,
-    group: XetDownloadStreamGroup,
+    group: Arc<FileDownloadSession>,
     hash: String,
     total: u64,
     etag: String,
 }
 
 impl Source {
-    pub(crate) fn new(client: HFClient, group: XetDownloadStreamGroup, hash: String, total: u64, etag: String) -> Self {
+    pub(crate) fn new(
+        client: HFClient,
+        group: Arc<FileDownloadSession>,
+        hash: String,
+        total: u64,
+        etag: String,
+    ) -> Self {
         Self {
             client,
             group,
@@ -29,21 +37,27 @@ impl Source {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        let _ = self.group.abort();
+        self.group.abort_active_streams();
     }
 }
 
 struct Stream {
-    inner: XetUnorderedDownloadStream,
+    inner: UnorderedDownloadStream,
+    group: Arc<FileDownloadSession>,
+    id: UniqueId,
     first_deadline: Option<tokio::time::Instant>,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
         self.inner.cancel();
+        self.group.unregister_stream_abort_callback(self.id);
     }
 }
 
 impl RangeSource for Source {
+    fn payload(&self) -> Option<u64> {
+        Some(self.group.report().total_transfer_bytes_completed)
+    }
     fn ranges_per_request(&self) -> usize {
         usize::MAX
     }
@@ -58,16 +72,18 @@ impl RangeSource for Source {
     }
     async fn stream(&self, start: u64, end: u64) -> Result<ChunkStream, RangeError> {
         let first_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let stream = tokio::time::timeout_at(
+        let (id, stream) = tokio::time::timeout_at(
             first_deadline,
             self.group
-                .download_unordered_stream(XetFileInfo::new(self.hash.clone(), self.total), Some(start..end + 1)),
+                .download_unordered_stream(&XetFileInfo::new(self.hash.clone(), self.total), Some(start..end + 1)),
         )
         .await
         .map_err(|_| HFError::OutputDeadline)?
-        .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
+        .map_err(|e| HFError::xet(XetOperation::StreamDownload, XetError::from(e)))?;
         let stream = Stream {
             inner: stream,
+            id,
+            group: self.group.clone(),
             first_deadline: Some(first_deadline),
         };
         Ok(Box::pin(futures::stream::try_unfold(stream, move |mut stream| async move {
@@ -77,7 +93,7 @@ impl RangeSource for Source {
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(90));
             let next = wait_for_output(deadline, stream.inner.next())
                 .await?
-                .map_err(|e| HFError::xet(XetOperation::StreamDownload, e))?;
+                .map_err(|e| HFError::xet(XetOperation::StreamDownload, XetError::from(e)))?;
             let next = next
                 .map(|(offset, bytes)| {
                     // Xet offsets are relative to the requested range, unlike HTTP offsets.
@@ -136,5 +152,24 @@ mod tests {
         assert!(matches!(error, HFError::OutputDeadline));
         assert!(can_fallback(&error));
         assert!(!can_fallback(&HFError::IntegrityMismatch));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transfer_samples_do_not_extend_the_output_deadline() {
+        use tokio::time::{Duration, Instant};
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let mut observed = Vec::new();
+        let result = crate::transfer::sample_while(wait_for_output(deadline, std::future::pending::<()>()), || {
+            observed.push(start.elapsed().as_millis());
+        })
+        .await;
+        assert!(matches!(result, Err(HFError::OutputDeadline)));
+        assert!(observed.len() > 200);
+        assert!(observed[0] < 1000);
+        assert_eq!(observed.last(), Some(&30000));
+        assert!(observed.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(can_fallback(&super::timeout()));
+        assert!(!matches!(super::timeout(), HFError::OutputDeadline));
     }
 }
