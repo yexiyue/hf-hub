@@ -371,3 +371,78 @@ async fn stalled_cas_read_falls_back_once_before_output_deadline() {
     let last = samples.last().unwrap();
     assert_eq!((last.phase, last.attempt, last.network), (Phase::Complete, 2, Some(3)));
 }
+
+#[tokio::test]
+#[ignore = "anonymous live test, downloads an 88 MB public model into an isolated cache"]
+async fn live_three_platform_resume() {
+    use super::{Platform, PlatformFile};
+
+    const NANO: PinnedFile<'static> = PinnedFile {
+        revision: "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68",
+        filename: "model-00001-of-00001.safetensors",
+        size: 87922568,
+        sha256: "34d9880d805eecb21bde975202b1c256dbd0eb98c8680b9d3aeffd2bc6ac2f67",
+        git_blob: None,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut saved = 0;
+    for (platform, repo, revision) in [
+        (
+            Platform::ModelScope,
+            "openmoss/MOSS-Audio-Tokenizer-Nano",
+            "69915402104d7b86c89867be84e677bc173d5714",
+        ),
+        (Platform::GitCode, "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano", NANO.revision),
+        (
+            Platform::Modelers,
+            "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano",
+            "c27915992c6a61e192c9468078e86e2ab1bdbec6",
+        ),
+    ] {
+        let client = HFClient::builder()
+            .cache_dir(tmp.path())
+            .endpoint("http://127.0.0.1:9")
+            .maybe_token(None)
+            .download_connections(1)
+            .retry_max_attempts(1)
+            .build()
+            .unwrap();
+        let model = client.model("OpenMOSS-Team", "MOSS-Audio-Tokenizer-Nano");
+        let routes = [PlatformFile {
+            platform,
+            repo,
+            revision,
+            filename: NANO.filename,
+            sample_sha256: "bb613e30a99d43c4e750d8ecf11e6a37da0612bb114522fcf9f135fa1d9e07c3",
+        }];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let transfer = model.download_pinned_with_platforms(NANO, OPTIONS, &routes, move |s| {
+            let _ = tx.send(s);
+        });
+        tokio::pin!(transfer);
+        let mut first = true;
+        loop {
+            tokio::select! {
+                biased;
+                Some(s)=rx.recv()=>{
+                    if s.phase==Phase::Http && first {
+                        eprintln!("{platform:?} resumed at {}",s.durable);
+                        assert_eq!(s.platform,Some(platform));
+                        assert!(s.durable>=saved);
+                        first=false;
+                    }
+                    if platform!=Platform::Modelers && s.durable>=saved+4194304 {
+                        saved=s.durable;
+                        break;
+                    }
+                }
+                result=&mut transfer=>{
+                    assert_eq!(result.unwrap().metadata().unwrap().len(),NANO.size);
+                    assert_eq!(platform,Platform::Modelers);
+                    assert!(!first);
+                    break;
+                }
+            }
+        }
+    }
+}

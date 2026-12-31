@@ -52,3 +52,9 @@ Git fork 解决源码维护和构建复现，不解决 crates.io 发布：Cargo 
 按尝试观察逻辑覆盖、已同步量和校验量。HTTP 报告实际文件响应载荷，Xet 1.8 乱序流没有网络报告，保留未知。前述聚合事件仅适用于文件组。首片段和后续重建期限归类为 OutputDeadline。SDK 可据此区分无输出和网络读取超时。通用 download_file 保留 Hub 元数据要求。
 
 macOS 回环使用 NO_PROXY=localhost,127.0.0.1,::1，避免代理将端口拒绝变为 502。运行 cargo test --locked -p talechime-hf-hub --all-features、全特性 Clippy 和 rustdoc。回环证明缓存发布、旧断点、错误响应及并发锁行为，不代表三平台实机或公网吞吐。
+
+## 按权重选择平台
+
+原生调用方可向 download_pinned_with_platforms 传入最多三个已核实的匿名大文件位置。魔搭与魔乐使用固定提交，GitCode 使用仓库和不可变 LFS oid。每次只信任对应平台的指定 HTTPS CDN，独立客户端不继承 Hub 请求头。并发获取偏移 8 MiB 的 64 KiB 样本，10 秒内最早满足 206 范围、总长和样本 SHA-256 的平台开始传输。20 秒读取空闲或异常范围可转下一候选，最后转主源。普通自定义地址仍受原始同源限制。每次选择仅持有当次下载链接，探测流量不计入文件进度。
+
+同一锁下保留原始 Hub 身份与断点。每次切换增加尝试编号并报告平台，只有完整内容通过本地摘要检查才发布。人工公网回归可运行 cargo test -p talechime-hf-hub --lib live_three_platform_resume -- --ignored --nocapture，使用临时目录和三个独立客户端，主源设为不可达，下载一个 87,922,568 字节公开权重。

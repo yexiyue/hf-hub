@@ -15,6 +15,9 @@ use crate::cache::storage as cache;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::transfer::{self, HttpSource};
 
+mod platform;
+pub use platform::{Platform, PlatformFile};
+
 /// A trusted immutable model file. The optional Git object id is for ordinary
 /// Git blobs. LFS weights use the manifest SHA-256 as the content address.
 #[derive(Clone, Copy)]
@@ -48,6 +51,8 @@ pub enum Phase {
 /// This is not wire usage and can differ from reconstructed length.
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
+    /// Named platform for the current payload, absent for the configured Hub.
+    pub platform: Option<Platform>,
     pub phase: Phase,
     pub attempt: u32,
     pub network: Option<u64>,
@@ -74,6 +79,7 @@ impl Attempt {
             observe: self.observe.clone(),
             sample: Sample {
                 phase,
+                platform: None,
                 attempt: self.sample.attempt + 1,
                 output_timeout,
                 network: (phase == Phase::Http).then_some(0),
@@ -212,9 +218,25 @@ impl<T: RepoType> HFRepository<T> {
         options: PinnedOptions,
         observe: impl Fn(Sample) + Send + Sync + 'static,
     ) -> HFResult<PathBuf> {
+        self.download_pinned_with_platforms(file, options, &[], observe).await
+    }
+
+    /// Race vetted anonymous weight routes, retaining the original Hub identity and
+    /// resuming from the same journal on another route or the configured Hub.
+    pub async fn download_pinned_with_platforms(
+        &self,
+        file: PinnedFile<'_>,
+        options: PinnedOptions,
+        routes: &[PlatformFile<'_>],
+        observe: impl Fn(Sample) + Send + Sync + 'static,
+    ) -> HFResult<PathBuf> {
+        let routed = !routes.is_empty();
         let client = &self.hf_client;
         validate(file, &self.owner, &self.name, client.endpoint())?;
-        if !client.cache_enabled() || (options.allow_plain_http && !client.inner.explicit_anonymous) {
+        if !client.cache_enabled()
+            || ((routed || options.allow_plain_http) && !client.inner.explicit_anonymous)
+            || (routed && file.git_blob.is_some())
+        {
             return Err(HFError::InvalidParameter("pinned file requires cache and anonymous compatibility".into()));
         }
         let mut attempt = Attempt {
@@ -229,6 +251,7 @@ impl<T: RepoType> HFRepository<T> {
             network: Arc::new(AtomicU64::new(0)),
             sample: Sample {
                 attempt: 0,
+                platform: None,
                 phase: Phase::Connecting,
                 network: None,
                 covered: 0,
@@ -240,10 +263,14 @@ impl<T: RepoType> HFRepository<T> {
         };
         attempt.emit(0, 0);
         let url = client.download_url(self.repo_type.url_prefix(), &self.repo_path(), file.revision, file.filename)?;
-        let resolved = self.pinned_source(file, &url, options.allow_plain_http).await?;
+        let primary = if routed {
+            None
+        } else {
+            Some(self.pinned_source(file, &url, options.allow_plain_http).await?)
+        };
         let root = client.cache_dir();
         let repo = cache::repo_folder_name(&self.repo_path(), self.repo_type.plural());
-        let key = &resolved.etag;
+        let key = primary.as_ref().map_or(file.sha256, |s| s.etag.as_str());
         let blob = cache::blob_path(root, &repo, key);
         let snapshot = cache::snapshot_path(root, &repo, file.revision, file.filename);
         let part = blob.with_file_name(format!("{key}.incomplete"));
@@ -258,52 +285,69 @@ impl<T: RepoType> HFRepository<T> {
             safe_path(root, path, path == &snapshot)?;
         }
         let _guard = cache::acquire_lock(root, &repo, key).await?;
-        let git = cache::is_commit_hash(key).then_some(key.as_str());
+        let git = cache::is_commit_hash(key).then_some(key);
         let hit = blob.try_exists()? && verify(&blob, file, git, &attempt).await?;
         if !hit {
-            if let Some(hash) = resolved.xet.filter(|_| options.use_xet) {
-                attempt = attempt.begin(Phase::Xet, false);
-                attempt.emit(0, 0);
-                let result = async {
-                    let source = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        self.resumable_xet_source(file.revision, hash, file.size, key.clone()),
-                    )
-                    .await
-                    .map_err(|_| transfer::xet_timeout())??;
-                    attempt.sample.network = Some(0);
-                    transfer::download_observed(&source, &part, file.filename, &None, false, Some(attempt.clone()))
+            if !routed || !platform::download(client, file, routes, &part, &mut attempt).await? {
+                let resolved = match &primary {
+                    Some(source) => source,
+                    None => &self.pinned_source(file, &url, options.allow_plain_http).await?,
+                };
+                if resolved.etag != key {
+                    return Err(HFError::IntegrityMismatch);
+                }
+                if let Some(hash) = resolved.xet.clone().filter(|_| options.use_xet) {
+                    attempt = attempt.begin(Phase::Xet, false);
+                    attempt.emit(0, 0);
+                    let result = async {
+                        let source = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            self.resumable_xet_source(file.revision, hash, file.size, key.to_owned()),
+                        )
                         .await
-                }
-                .await;
-                match result {
-                    Ok(true) => {},
-                    Err(error)
-                        if options.http_fallback
-                            && !client.download_checkpoint_failed()
-                            && transfer::can_fallback_from_xet(&error) =>
-                    {
-                        tracing::warn!("Xet unavailable; falling back to HTTP with saved range checkpoints");
-                        attempt = attempt.begin(Phase::Http, matches!(error, HFError::OutputDeadline));
-                    },
-                    Err(error) => return Err(error),
-                    Ok(false) => return Err(HFError::malformed_response("unexpected Xet range response")),
-                }
-            } else {
-                attempt = attempt.begin(Phase::Http, false);
-            }
-            if attempt.sample.phase == Phase::Http {
-                let mut source = HttpSource::new(client.clone(), url, resolved.body, file.size, key.clone());
-                source.plain = resolved.plain;
-                if !transfer::download_observed(&source, &part, file.filename, &None, false, Some(attempt.clone()))
-                    .await?
-                {
-                    source.sequential = true;
+                        .map_err(|_| transfer::xet_timeout())??;
+                        attempt.sample.network = Some(0);
+                        transfer::download_observed(&source, &part, file.filename, &None, false, Some(attempt.clone()))
+                            .await
+                    }
+                    .await;
+                    match result {
+                        Ok(true) => {},
+                        Err(error)
+                            if options.http_fallback
+                                && !client.download_checkpoint_failed()
+                                && transfer::can_fallback_from_xet(&error) =>
+                        {
+                            tracing::warn!("Xet unavailable; falling back to HTTP with saved range checkpoints");
+                            attempt = attempt.begin(Phase::Http, matches!(error, HFError::OutputDeadline));
+                        },
+                        Err(error) => return Err(error),
+                        Ok(false) => return Err(HFError::malformed_response("unexpected Xet range response")),
+                    }
+                } else {
                     attempt = attempt.begin(Phase::Http, false);
-                    if !transfer::download_observed(&source, &part, file.filename, &None, true, Some(attempt.clone()))
+                }
+                if attempt.sample.phase == Phase::Http {
+                    let mut source =
+                        HttpSource::new(client.clone(), url, resolved.body.clone(), file.size, key.to_owned());
+                    source.plain = resolved.plain;
+                    if !transfer::download_observed(&source, &part, file.filename, &None, false, Some(attempt.clone()))
                         .await?
                     {
-                        return Err(HFError::malformed_response("sequential file response invalid"));
+                        source.sequential = true;
+                        attempt = attempt.begin(Phase::Http, false);
+                        if !transfer::download_observed(
+                            &source,
+                            &part,
+                            file.filename,
+                            &None,
+                            true,
+                            Some(attempt.clone()),
+                        )
+                        .await?
+                        {
+                            return Err(HFError::malformed_response("sequential file response invalid"));
+                        }
                     }
                 }
             }
